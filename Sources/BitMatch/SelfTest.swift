@@ -226,8 +226,57 @@ enum SelfTest {
         checkProfiles(check)
         checkRestore(check)
         checkProtection(check)
+        checkManual(check)
         print(failures == 0 ? "All checks passed. (\(checks))" : "\(failures) check(s) FAILED.")
         return failures == 0
+    }
+
+    private static func checkManual(_ check: (String, Bool) -> Void) {
+        let state = AppState(live: false)
+        var snapshot = AudioDevice.Snapshot(id: 53, name: "USB", rate: 48000, bits: 24, rates: [44100, 48000],
+                                            physicalRate: 48000, uid: "device", transport: kAudioDeviceTransportTypeUSB)
+        state.show(snapshot, settled: false)
+        let player = AudioDevice.OutputProcess(bundleID: "com.spotify.client", pid: 99)
+        let safari = AudioDevice.OutputProcess(bundleID: "com.apple.WebKit.GPU", pid: 70)
+        state.ownerOfProcess = { _ in .app("com.apple.Safari") }
+        state.selectManual(96000)
+        check("manual rejects unsupported rates", state.lastRequest == nil)
+        state.selectManual(48000)
+        check("manual works while paused and keeps depth", state.lastRequest == OutputRequest(rate: 48000, depth: 0, minimum: 0, fixed: true))
+        check("manual verifies physical output", state.status == .matched && state.profile.mode == .follow)
+        state.handleActivity([player])
+        check("manual survives playback", state.lastRequest?.rate == 48000)
+        state.selectManual(nil)
+        check("manual release resumes profile", state.lastRequest?.rate == 44100)
+        state.pin(.browser)
+        check("pin waits for a silent browser", state.lastRequest == nil && !state.isFollowingPlayback)
+        state.handleActivity([player, safari])
+        state.handleActivity([player, safari])
+        check("pinned Safari beats a player", state.activeSourceID == "browser" && state.lastRequest?.rate == 48000)
+        check("diagnostics list both active apps", state.audibleApps.count == 2)
+        state.handleActivity([player])
+        check("pin blocks competing player during pause", state.lastRequest == nil)
+        state.setRule(.ignore, for: .browser)
+        check("ignoring the pinned app releases the session", state.pinnedID == nil && state.lastRequest?.rate == 44100)
+        state.selectManual(48000)
+        state.handleActivity([player], protection: .input)
+        state.selectManual(44100)
+        check("manual cannot bypass active input", state.lastRequest == nil && state.manualRate == nil)
+        state.handleActivity([player])
+        state.selectManual(48000)
+        state.autoSwitch = false
+        state.selectManual(48000)
+        check("master switch overrides manual", state.manualRate == nil && state.lastRequest == nil)
+        state.autoSwitch = true
+        state.pin(.spotify)
+        state.selectManual(48000)
+        snapshot.uid = "display"
+        snapshot.transport = kAudioDeviceTransportTypeDisplayPort
+        state.show(snapshot, settled: false)
+        check("output change clears session overrides", state.pinnedID == nil && state.manualRate == nil)
+        state.selectManual(48000)
+        check("monitor-only blocks manual writes", state.lastRequest == nil)
+        check("previews and tests cannot check for updates", !state.updates.available && !state.updates.automatic)
     }
 
     private static func checkProtection(_ check: (String, Bool) -> Void) {

@@ -39,13 +39,19 @@ final class AppState: ObservableObject {
     @Published private(set) var activeStream: StreamFormat?
     /// The source whose rule picker is open in the popover.
     @Published var expandedSourceID: String?
-    enum Panel { case apps, profile, diagnostics }
+    enum Panel { case apps, profile, diagnostics, manual }
+    @Published private(set) var manualRate: Double?
+    @Published private(set) var pinnedID: String?
+    @Published var showUpdates = false
+    let updates: Updates
+
     @Published var panel = Panel.apps
     @Published private(set) var protectionReason: WorkProtection?
     @Published private(set) var audibleApps: [String] = []
     @Published private(set) var history: [OutputChange] = []
     @Published var protectWork = true {
         didSet {
+            if protected { manualRate = nil }
             if live { UserDefaults.standard.set(protectWork, forKey: "protectWork") }
             applyActive()
         }
@@ -70,6 +76,7 @@ final class AppState: ObservableObject {
 
     @Published var autoSwitch: Bool {
         didSet {
+            if !autoSwitch { manualRate = nil }
             if live { UserDefaults.standard.set(autoSwitch, forKey: "autoSwitch") }
             applyActive()
         }
@@ -126,6 +133,7 @@ final class AppState: ObservableObject {
     /// `live: false` builds an inert instance for previews and self-tests.
     init(live: Bool = true) {
         self.live = live
+        updates = Updates(live: live)
         let defaults = UserDefaults.standard
         profiles = ProfileLibrary(defaults: live ? defaults : nil)
         autoSwitch = live ? (defaults.object(forKey: "autoSwitch") as? Bool ?? true) : true
@@ -348,6 +356,7 @@ final class AppState: ObservableObject {
     func handleActivity(_ processes: [AudioDevice.OutputProcess], protection: WorkProtection? = nil) {
         let wasProtected = protected
         if protectionReason != protection { protectionReason = protection }
+        if protected { manualRate = nil }
         var playingNow = Set<String>()
         var pidsNow: [String: Set<pid_t>] = [:]
         func heard(_ id: String, from pid: pid_t) {
@@ -462,6 +471,8 @@ final class AppState: ObservableObject {
         restoreProblem = nil
         expandedSourceID = nil
         activeSourceID = nil
+        manualRate = nil
+        pinnedID = nil
         isFollowingPlayback = false
         activeStream = nil
         lastRequest = nil
@@ -508,14 +519,17 @@ final class AppState: ObservableObject {
                 audibleSince[source.id] = nil
             }
         }
+        if let id = pinnedID, !sources.contains(where: { $0.id == id && rule(for: $0) != .ignore }) {
+            pinnedID = nil
+        }
         // Highest rank wins; within a rank, whichever started most recently.
-        let best = sources
+        let best = sources.filter { pinnedID == nil || pinnedID == $0.id }
             .compactMap { source in audibleSince[source.id].map { (source: source, since: $0) } }
             .max { ($0.source.rank, $0.since) < ($1.source.rank, $1.since) }?
             .source
 
         // When nothing is audible, stay on the last source instead of guessing.
-        var next = best?.id ?? activeSourceID
+        var next = best?.id ?? pinnedID ?? activeSourceID
         if let id = next, sources.first(where: { $0.id == id }).map({ rule(for: $0) == .ignore }) ?? true {
             next = nil
         }
@@ -524,7 +538,8 @@ final class AppState: ObservableObject {
         isFollowingPlayback = audible
         activeSourceID = next
         appLog.notice("now following: \(next ?? "nothing", privacy: .public)")
-        applyActive()
+        // Changing players alone must not reapply a manual choice.
+        if manualRate == nil { applyActive() } else { refreshRequest() }
         return true
     }
 
@@ -615,7 +630,7 @@ final class AppState: ObservableObject {
     }
 
     var status: MatchStatus {
-        guard canSwitch, isFollowingPlayback, let rate = deviceRate else { return .idle }
+        guard canSwitch, isFollowingPlayback || manualRate != nil, let rate = deviceRate else { return .idle }
         if isSwitching { return .switching }
         guard let target = lastRequest ?? wantedFormat(), let physicalRate, let bits = deviceBits else { return .idle }
         if rate != target.rate || physicalRate != target.rate || bits < target.minimum { return .mismatch }
@@ -633,6 +648,7 @@ final class AppState: ObservableObject {
             return L("Idle", "대기 중")
         case .switching: return L("Switching", "전환 중")
         case .matched:
+            if manualRate != nil { return L("Manual", "수동") }
             if profile.mode == .fixed { return L("Fixed", "고정") }
             return L("Matched", "일치")
         case .mismatch: return L("Mismatch", "불일치")
@@ -664,6 +680,9 @@ final class AppState: ObservableObject {
                          "장치의 \(expectedOutput.bits)비트 출력을 확인하지 못했습니다.")
             }
         }
+        if manualRate != nil {
+            return L("Couldn’t keep the current output depth at this rate.", "이 샘플레이트에서 현재 비트뎁스를 유지할 수 없습니다.")
+        }
         if !matchBitDepth {
             return L("The current bit depth is below the source. Choose Smart or Track in the output profile.",
                      "장치 비트뎁스가 음원보다 낮습니다. 장치 프로필에서 스마트 또는 원본을 선택하세요.")
@@ -674,6 +693,7 @@ final class AppState: ObservableObject {
     }
 
     var profileSummary: String {
+        if let manualRate { return L("Manual", "수동") + " · " + formatRate(manualRate) }
         guard autoSwitch else { return L("Off", "꺼짐") }
         switch profile.mode {
         case .monitor: return L("Monitor only", "표시만")
@@ -695,7 +715,12 @@ final class AppState: ObservableObject {
 
     /// The format the active source calls for, or nil if the device should be left alone.
     private func wantedFormat() -> OutputRequest? {
-        guard canSwitch, isFollowingPlayback, let source = activeSource else { return nil }
+        guard canSwitch else { return nil }
+        if let manualRate {
+            guard deviceRates.contains(manualRate) else { return nil }
+            return OutputRequest(rate: manualRate, depth: 0, minimum: 0, fixed: true)
+        }
+        guard isFollowingPlayback, let source = activeSource else { return nil }
         var rate: Double?
         var depth: Int?
         switch rule(for: source) {
@@ -737,7 +762,7 @@ final class AppState: ObservableObject {
             """)
         isSwitching = true
         restoreProblem = nil
-        devices.match(request, on: deviceID, uid: deviceUID, restoreAfter: profile.restore, protect: protectWork)
+        devices.match(request, on: deviceID, uid: deviceUID, restoreAfter: manualRate == nil ? profile.restore : .off, protect: protectWork)
     }
 
     func updateProfile(_ change: (inout DeviceProfile) -> Void) {
@@ -748,7 +773,23 @@ final class AppState: ObservableObject {
         profile = next
         profiles.save(next, uid: deviceUID)
         restoreProblem = nil
+        manualRate = nil
         if !reevaluate() { applyActive() }
+    }
+
+    /// A manual override applies only to this output session. Never edit the saved profile.
+    func selectManual(_ rate: Double?) {
+        if let rate {
+            guard canSwitch, deviceUID != nil, deviceRates.contains(rate) else { return }
+        }
+        manualRate = rate
+        applyActive()
+    }
+
+    func pin(_ source: Source?) {
+        if let source, rule(for: source) == .ignore { return }
+        pinnedID = source?.id
+        if !reevaluate() { refreshRequest() }
     }
 
     func setRule(_ rule: SourceRule, for source: Source) {

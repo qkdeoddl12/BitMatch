@@ -44,11 +44,18 @@ struct PopoverView: View {
                 notice(problem, symbol: "arrow.uturn.backward.circle")
             }
             SegmentedPicker(options: [(.apps, L("Apps", "재생 앱")), (.profile, L("Profile", "장치")),
-                                      (.diagnostics, L("Diagnostics", "진단"))], selection: $state.panel)
+                                      (.diagnostics, L("Status", "진단")), (.manual, L("Manual", "수동"))], selection: $state.panel)
             if state.protected, state.panel != .diagnostics, let reason = state.protectionReason {
                 notice(reason.message, symbol: "shield.fill")
             }
+            if let rate = state.manualRate, state.panel != .manual {
+                sessionAction(L("Manual", "수동") + " · " + formatRate(rate)) { state.selectManual(nil) }
+            }
+            if let id = state.pinnedID, let source = state.sources.first(where: { $0.id == id }) {
+                sessionAction(L("Pinned", "재생 앱 고정") + " · " + source.name) { state.pin(nil) }
+            }
             switch state.panel {
+            case .manual: ManualView(state: state)
             case .diagnostics: DiagnosticsView(state: state)
             case .profile: ProfileView(state: state)
             case .apps:
@@ -61,10 +68,23 @@ struct PopoverView: View {
             Divider()
             settings
             Divider()
+            if state.showUpdates {
+                UpdateSettings(updates: state.updates)
+                Divider()
+            }
             footer
         }
         .padding(16)
         .frame(width: 340)
+    }
+
+    private func sessionAction(_ title: String, action: @escaping () -> Void) -> some View {
+        HStack {
+            Text(title).lineLimit(1)
+            Spacer()
+            Button(L("Release", "해제"), action: action).buttonStyle(.plain)
+                .foregroundStyle(Theme.good(scheme))
+        }.font(.system(size: 12, weight: .medium))
     }
 
     // MARK: Header
@@ -283,6 +303,13 @@ struct PopoverView: View {
         let current = state.rule(for: source)
         let rows = chipRows(ruleChoices(for: source))
         return VStack(spacing: 5) {
+            if current != .ignore && state.pinnedID != source.id {
+                Button { state.pin(source) } label: {
+                    Label(L("Follow only this app", "이 앱만 따라가기"), systemImage: "pin")
+                        .font(.system(size: 11.5))
+                        .frame(maxWidth: .infinity, alignment: .leading).padding(.bottom, 3)
+                }.buttonStyle(.plain).foregroundStyle(Theme.good(scheme))
+            }
             ForEach(rows.indices, id: \.self) { row in
                 HStack(spacing: 5) {
                     ForEach(rows[row].indices, id: \.self) { column in
@@ -355,6 +382,9 @@ struct PopoverView: View {
             Text("v\(appVersion)")
                 .foregroundStyle(.tertiary)
             Spacer()
+            Button { state.showUpdates.toggle() } label: {
+                Label(L("Updates", "업데이트"), systemImage: state.showUpdates ? "chevron.up" : "arrow.down.circle")
+            }
             Button("GitHub") {
                 if let url = URL(string: "https://github.com/qkdeoddl12/BitMatch") {
                     NSWorkspace.shared.open(url)

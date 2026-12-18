@@ -5,7 +5,7 @@ import SwiftUI
 enum Launcher {
     @MainActor
     static func main() {
-        // Developer tool: `BitMatch --render icon|popover|profile|players|social <out.png>` draws artwork without launching the app.
+        // Developer tool: `BitMatch --render icon|popover|profile|diagnostics|manual|players|social <out.png>` draws artwork without launching the app.
         let arguments = CommandLine.arguments
         if let flag = arguments.firstIndex(of: "--render"), arguments.count > flag + 2 {
             let ok = PreviewRenderer.render(arguments[flag + 1], to: arguments[flag + 2])

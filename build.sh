@@ -19,6 +19,9 @@ if [[ -e "$APP" ]]; then
 fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/BitMatch"
+mkdir -p "$APP/Contents/Frameworks"
+ditto "$(dirname "$BINARY")/Sparkle.framework" "$APP/Contents/Frameworks/Sparkle.framework"
+cp Resources/Sparkle-LICENSE.txt "$APP/Contents/Resources/"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
 
 cat > "$APP/Contents/Info.plist" <<PLIST
@@ -35,6 +38,14 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
     <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key><string>14.2</string>
+    <key>SUFeedURL</key><string>https://github.com/qkdeoddl12/BitMatch/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key><string>VWhnQEdugsTHNHJIkSg8owadP0mmMpf4KtiLVIKKuGA=</string>
+    <key>SUEnableAutomaticChecks</key><false/>
+    <key>SUAutomaticallyUpdate</key><false/>
+    <key>SUEnableSystemProfiling</key><false/>
+    <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SURequireSignedFeed</key><true/>
+    <key>SURequireFeedBundleIdentifier</key><true/>
     <key>LSUIElement</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
     <key>NSHumanReadableCopyright</key><string>MIT License</string>

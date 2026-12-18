@@ -15,8 +15,8 @@ enum PreviewRenderer {
             let renderer = ImageRenderer(content: showcase)
             renderer.scale = 2
             image = renderer.cgImage
-        case "profile", "diagnostics":
-            let renderer = ImageRenderer(content: panel(.dark, scene: .appleMusic, tab: kind == "profile" ? .profile : .diagnostics)
+        case "profile", "diagnostics", "manual":
+            let renderer = ImageRenderer(content: panel(.dark, scene: .appleMusic, tab: kind == "profile" ? .profile : kind == "manual" ? .manual : .diagnostics)
                 .padding(36).background(backdrop))
             renderer.scale = 2
             image = renderer.cgImage
@@ -102,6 +102,7 @@ enum PreviewRenderer {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
         let model = AppState.sample(scene)
         model.panel = tab
+        if tab == .manual { model.selectManual(96000) }
         return PopoverView(state: model)
             .background(scheme == .dark ? Color(white: 0.13) : Color(white: 0.97))
             .clipShape(shape)
