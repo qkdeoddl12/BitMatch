@@ -42,7 +42,7 @@ struct StreamFormat: Equatable {
     static func parse(_ line: String) -> StreamFormat? {
         guard line.contains("Creating AudioQueue with format"),
               let pidText = capture(#"\[(\d+):[0-9a-fA-F]+\] \[com\.apple\.coremedia"#, in: line),
-              let pid = pid_t(pidText),
+              let pid = pid_t(pidText), pid > 0,
               let rateText = capture(#"sampleRate:(\d+)"#, in: line),
               let rate = Double(rateText), rate >= 8000, rate <= 768_000
         else { return nil }
@@ -75,7 +75,7 @@ struct TrackFormat: Equatable {
     static func parse(_ line: String) -> TrackFormat? {
         guard line.contains("fpfs_ReportAudioPlaybackThroughFigLog"),
               let rateText = capture(#"\[SampleRate (\d+)\]"#, in: line),
-              let rate = Double(rateText), rate > 0
+              let rate = Double(rateText), (8000...768000).contains(rate)
         else { return nil }
         return TrackFormat(
             codec: capture(#"\[AudioFormat (\w+)"#, in: line) ?? "?",
@@ -172,13 +172,13 @@ final class LogWatcher: @unchecked Sendable {
 
     /// Checks recent history for a format line the stream never delivered. If there is one,
     /// the stream is stuck: deliver the format and replace the stream.
-    func resync() {
+    func resync(since earliest: Date) {
         DispatchQueue.global(qos: .utility).async { [self] in
             guard let recent = Self.mostRecent(in: Self.history(last: "2m")) else { return }
             lock.lock()
             let seen = lastStamp
             lock.unlock()
-            if let stamp = recent.stamp, let seen, stamp <= seen { return }
+            guard let stamp = recent.stamp, stamp >= earliest, stamp > (seen ?? .distantPast) else { return }
             appLog.notice("log stream missed a format line; restarting it")
             noteStamp(recent.stamp)
             DispatchQueue.main.async { self.onFormat(recent.format, true) }

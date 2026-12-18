@@ -1,10 +1,17 @@
 import AppKit
+import CoreAudio
 import ServiceManagement
 
 struct NowPlaying: Equatable {
     var title: String?
     var artist: String?
     var isPlaying: Bool
+    var persistentID: String? = nil
+
+    func sameItem(as other: NowPlaying) -> Bool {
+        if let a = persistentID, let b = other.persistentID { return a == b }
+        return title != nil && title == other.title && artist == other.artist
+    }
 }
 
 @MainActor
@@ -19,6 +26,8 @@ final class AppState: ObservableObject {
     @Published private(set) var sources: [Source] = Source.builtIn
     @Published private(set) var rules: [String: SourceRule] = [:]
     @Published private(set) var activeSourceID: String?
+    // Keep the last selection for display, never as authority to change a silent device.
+    @Published private(set) var isFollowingPlayback = false
     @Published private(set) var nowPlaying: [String: NowPlaying] = [:]
     /// The format of Apple Music's current track.
     @Published private(set) var trackFormat: TrackFormat?
@@ -31,6 +40,8 @@ final class AppState: ObservableObject {
     @Published private(set) var deviceName: String?
     @Published private(set) var deviceRate: Double?
     @Published private(set) var deviceBits: Int?
+    @Published private(set) var physicalRate: Double?
+    private var deviceID: AudioDeviceID?
     @Published private(set) var deviceRates: [Double] = []
     @Published private(set) var isSwitching = false
 
@@ -94,6 +105,9 @@ final class AppState: ObservableObject {
     }
 
     private var lastLiveFormat = Date.distantPast
+    private var waitingForMusicFormat = false
+    private var unpairedMusicFormat = false
+    private var musicGeneration = 0
     private var lastResync = Date.distantPast
 
     /// `live: false` builds an inert instance for previews and self-tests.
@@ -133,7 +147,7 @@ final class AppState: ObservableObject {
             Task { @MainActor in self?.show(snapshot, settled: settled) }
         }
         devices.onDefaultDeviceChange = { [weak self] in
-            Task { @MainActor in self?.applyActive() }
+            Task { @MainActor in self?.outputChanged() }
         }
         devices.onActivity = { [weak self] processes in
             Task { @MainActor in self?.handleActivity(processes) }
@@ -166,7 +180,7 @@ final class AppState: ObservableObject {
             watcher.restart()
             Task { @MainActor in
                 try? await Task.sleep(nanoseconds: 2_000_000_000)
-                self?.applyActive()
+                self?.outputChanged()
             }
         }
 
@@ -182,7 +196,8 @@ final class AppState: ObservableObject {
             let info = NowPlaying(
                 title: note.userInfo?["Name"] as? String,
                 artist: note.userInfo?["Artist"] as? String,
-                isPlaying: note.userInfo?["Player State"] as? String == "Playing"
+                isPlaying: note.userInfo?["Player State"] as? String == "Playing",
+                persistentID: note.userInfo?["PersistentID"].map { String(describing: $0) }
             )
             Task { @MainActor in self?.playerChanged(id, info) }
         }
@@ -191,24 +206,38 @@ final class AppState: ObservableObject {
     // MARK: Inputs
 
     func playerChanged(_ id: String, _ info: NowPlaying) {
+        if id == Source.music.id {
+            musicGeneration += 1
+            // The player's notification and the log arrive independently, in either order.
+            let justReported = unpairedMusicFormat && Date().timeIntervalSince(lastLiveFormat) < 1
+            if info.isPlaying && !justReported && nowPlaying[id]?.sameItem(as: info) != true {
+                trackFormat = nil
+                waitingForMusicFormat = true
+            }
+            unpairedMusicFormat = false
+        }
         nowPlaying[id] = info
         playing[id] = info.isPlaying
         if info.isPlaying {
             graceUntil[id] = Date().addingTimeInterval(5)
             if live, id == Source.music.id { expectFormatSoon() }
         }
-        reevaluate()
+        if !reevaluate() { refreshRequest() }
         if live { devices.pollActivityNow() }
     }
 
     func received(_ format: TrackFormat, live: Bool) {
         // History is only a fallback for the track that was already playing at launch.
-        if !live, trackFormat != nil { return }
+        if !live, trackFormat != nil || waitingForMusicFormat || lastLiveFormat != .distantPast { return }
         if live {
             // A fresh format line means Music started rendering this instant.
             lastLiveFormat = Date()
-            playing[Source.music.id] = true
-            graceUntil[Source.music.id] = Date().addingTimeInterval(5)
+            unpairedMusicFormat = !waitingForMusicFormat
+            waitingForMusicFormat = false
+            // A late log line must not undo an explicit pause.
+            if playing[Source.music.id] != false {
+                graceUntil[Source.music.id] = Date().addingTimeInterval(5)
+            }
         }
         // Music often logs the same format twice in a row; only note real changes.
         if format != trackFormat {
@@ -220,7 +249,7 @@ final class AppState: ObservableObject {
         }
         problem = nil
         trackFormat = format
-        if !reevaluate(), activeSourceID == Source.music.id { applyActive() }
+        if !reevaluate(), activeSourceID == Source.music.id { refreshRequest() }
     }
 
     /// An app's media engine announced the stream it is about to play.
@@ -277,13 +306,14 @@ final class AppState: ObservableObject {
     /// If none shows up, ask the watcher to check whether its log stream has gone quiet.
     private func expectFormatSoon() {
         let announced = Date()
+        let generation = musicGeneration
         Task { @MainActor [weak self] in
             try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard let self else { return }
-            let sawFormat = self.lastLiveFormat > announced.addingTimeInterval(-4)
+            guard let self, self.musicGeneration == generation else { return }
+            let sawFormat = !self.waitingForMusicFormat && self.lastLiveFormat > announced.addingTimeInterval(-4)
             guard !sawFormat, Date().timeIntervalSince(self.lastResync) > 15 else { return }
             self.lastResync = Date()
-            self.watcher?.resync()
+            self.watcher?.resync(since: announced.addingTimeInterval(-1))
         }
     }
 
@@ -333,8 +363,8 @@ final class AppState: ObservableObject {
                 }
             }
         }
-        // A silent source keeps its last processes, so its stream format survives a pause.
-        for (id, pids) in pidsNow { sourcePIDs[id] = pids }
+        // Keep pre-roll formats in streams, but only a currently active PID may cause a write.
+        sourcePIDs = pidsNow
         // Forget apps that went quiet and were never given a rule.
         found.removeAll { source in
             source.kind == .other && !playingNow.contains(source.id)
@@ -363,12 +393,24 @@ final class AppState: ObservableObject {
         return answer
     }
 
-    private func show(_ snapshot: AudioDevice.Snapshot?, settled: Bool) {
+    private func outputChanged() {
+        devices.cancelPending()
+        deviceID = nil
+        isSwitching = false
+        devices.refresh()
+        devices.pollActivityNow()
+    }
+
+    func show(_ snapshot: AudioDevice.Snapshot?, settled: Bool) {
+        let changed = deviceID != snapshot?.id
+        deviceID = snapshot?.id
         deviceName = snapshot?.name
         deviceRate = snapshot?.rate
         deviceBits = snapshot?.bits
         deviceRates = snapshot?.rates ?? []
-        if settled { isSwitching = false }
+        physicalRate = snapshot?.physicalRate
+        if settled || changed { isSwitching = false }
+        if changed && isFollowingPlayback { applyActive() }
     }
 
     // MARK: Choosing the source
@@ -408,7 +450,9 @@ final class AppState: ObservableObject {
         if let id = next, sources.first(where: { $0.id == id }).map({ rule(for: $0) == .ignore }) ?? true {
             next = nil
         }
-        guard next != activeSourceID else { return false }
+        let audible = best != nil
+        guard next != activeSourceID || isFollowingPlayback != audible else { return false }
+        isFollowingPlayback = audible
         activeSourceID = next
         appLog.notice("now following: \(next ?? "nothing", privacy: .public)")
         applyActive()
@@ -477,12 +521,12 @@ final class AppState: ObservableObject {
     }
 
     var status: MatchStatus {
-        guard let wanted = sourceRate, let rate = deviceRate else { return .idle }
+        guard isFollowingPlayback, let wanted = sourceRate, let rate = deviceRate else { return .idle }
         if isSwitching { return .switching }
-        if rate != wanted { return .mismatch }
-        if let track = followedTrack, track.isLossless, let bits = deviceBits, bits < track.bitDepth {
-            return .mismatch
-        }
+        guard let physicalRate, let bits = deviceBits else { return .idle }
+        if rate != wanted || physicalRate != wanted { return .mismatch }
+        let minimum = max(followedTrack?.bitDepth ?? 0, lastRequest?.depth ?? 0)
+        if bits < minimum { return .mismatch }
         return .matched
     }
 
@@ -503,6 +547,10 @@ final class AppState: ObservableObject {
                      "자동 전환이 꺼져 있어 macOS가 오디오를 변환하고 있습니다.")
         }
         let device = deviceName ?? L("This device", "이 장치")
+        if let physicalRate, rate == wanted, physicalRate != rate {
+            return L("The device still reports \(formatRate(physicalRate)) on its physical output.",
+                     "장치의 실제 출력은 아직 \(formatRate(physicalRate))입니다.")
+        }
         if rate != wanted {
             if deviceRates.contains(wanted) {
                 return L("Couldn't switch \(device). Another app may have exclusive control of it.",
@@ -515,7 +563,7 @@ final class AppState: ObservableObject {
             return L("The device is set below this track's bit depth. Turn on “Match bit depth too” to fix it.",
                      "장치의 비트뎁스가 곡보다 낮습니다. “비트뎁스도 맞추기”를 켜면 해결됩니다.")
         }
-        let bits = followedTrack?.bitDepth ?? 0
+        let bits = max(followedTrack?.bitDepth ?? 0, lastRequest?.depth ?? 0)
         return L("\(device) can't output \(bits)-bit at this rate.",
                  "\(device)은(는) 이 샘플레이트에서 \(bits)-bit 출력을 지원하지 않습니다.")
     }
@@ -528,7 +576,7 @@ final class AppState: ObservableObject {
 
     /// The format the active source calls for, or nil if the device should be left alone.
     private func wantedFormat() -> (rate: Double, depth: Int)? {
-        guard autoSwitch, let source = activeSource else { return nil }
+        guard autoSwitch, isFollowingPlayback, let source = activeSource else { return nil }
         switch rule(for: source) {
         case .auto:
             if source.kind == .music {
@@ -550,7 +598,9 @@ final class AppState: ObservableObject {
         noteActiveStream()
         lastRequest = wantedFormat()
         guard live else { return }
-        guard let request = lastRequest else {
+        guard let request = lastRequest, let deviceID else {
+            devices.cancelPending()
+            isSwitching = false
             devices.refresh()
             return
         }
@@ -559,7 +609,7 @@ final class AppState: ObservableObject {
             \(self.activeStream == nil ? "" : " (reported by the app)", privacy: .public)
             """)
         isSwitching = true
-        devices.match(sampleRate: request.rate, bitDepth: request.depth)
+        devices.match(sampleRate: request.rate, bitDepth: request.depth, on: deviceID)
     }
 
     func setRule(_ rule: SourceRule, for source: Source) {
@@ -591,6 +641,7 @@ extension AppState {
     /// Fixed sample data for screenshots.
     static func sample(_ scene: SampleScene) -> AppState {
         let state = AppState(live: false)
+        state.isFollowingPlayback = true
         state.deviceName = "USB DAC"
         state.deviceRates = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000]
         switch scene {
@@ -616,6 +667,7 @@ extension AppState {
             state.deviceRate = 48000
             state.deviceBits = 24
         }
+        state.physicalRate = state.deviceRate
         return state
     }
 }

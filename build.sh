@@ -6,12 +6,17 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 VERSION="$(sed -n 's/^let appVersion = "\(.*\)"$/\1/p' Sources/BitMatch/Support.swift)"
+BUILD_NUMBER="$(echo "$VERSION" | awk -F. '{print $1*10000+$2*100+$3}')"
 APP="${APP:-BitMatch.app}"
 
 swift build -c release
 BINARY="$(swift build -c release --show-bin-path)/BitMatch"
 
-rm -rf "$APP"; mkdir -p "$(dirname "$APP")"
+# Refuse to replace a directory that isn't a BitMatch bundle.
+[[ "$APP" == */BitMatch.app || "$APP" == "BitMatch.app" ]] || exit 1
+if [[ -e "$APP" ]]; then
+    [[ ! -L "$APP" && -f "$APP/Contents/MacOS/BitMatch" ]] || exit 1
+fi
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 cp "$BINARY" "$APP/Contents/MacOS/BitMatch"
 cp Resources/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
@@ -28,7 +33,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>CFBundleIconFile</key><string>AppIcon</string>
     <key>CFBundlePackageType</key><string>APPL</string>
     <key>CFBundleShortVersionString</key><string>${VERSION}</string>
-    <key>CFBundleVersion</key><string>1</string>
+    <key>CFBundleVersion</key><string>$BUILD_NUMBER</string>
     <key>LSMinimumSystemVersion</key><string>14.2</string>
     <key>LSUIElement</key><true/>
     <key>LSApplicationCategoryType</key><string>public.app-category.music</string>
@@ -38,4 +43,4 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 PLIST
 
 codesign --force --sign - "$APP"
-echo "Built $PWD/$APP"
+echo "Built ${APP:a}"

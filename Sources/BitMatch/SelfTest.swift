@@ -6,11 +6,18 @@ import Foundation
 enum SelfTest {
     static func run() -> Bool {
         var failures = 0
+        var checks = 0
+        func check(_ step: String, _ ok: Bool) {
+            checks += 1
+            if !ok { failures += 1 }
+            print("\(ok ? "PASS" : "FAIL")  \(step)")
+        }
         let state = AppState(live: false)
         state.autoSwitch = true
         state.matchBitDepth = true
 
         func expect(_ step: String, source: String?, rate: Double?, depth: Int? = nil) {
+            checks += 1
             let request = state.lastRequest
             let ok = state.activeSourceID == source && request?.rate == rate
                 && (depth == nil || request?.depth == depth)
@@ -75,7 +82,7 @@ enum SelfTest {
         expect("with Spotify paused the browser is followed", source: "browser", rate: 48000, depth: 24)
 
         state.handleActivity([])
-        expect("silence keeps the last source", source: "browser", rate: 48000)
+        expect("silence keeps the last source", source: "browser", rate: nil)
 
         state.playerChanged("music", playing)
         expect("resuming Apple Music returns to its track", source: "music", rate: 96000, depth: 24)
@@ -108,11 +115,11 @@ enum SelfTest {
         state.matchBitDepth = true
         state.playerChanged("spotify", paused)
         state.handleActivity([])
-        expect("with everything quiet the last source stays", source: "browser", rate: 48000, depth: 24)
+        expect("with everything quiet the last source stays", source: "browser", rate: nil)
 
         state.handleActivity([stranger])
         state.handleActivity([stranger])
-        expect("an app BitMatch doesn't know never takes over", source: "browser", rate: 48000, depth: 24)
+        expect("an app BitMatch doesn't know never takes over", source: "browser", rate: nil)
 
         state.handleActivity([bugs])
         state.handleActivity([bugs])
@@ -128,7 +135,7 @@ enum SelfTest {
         expect("history never overrides a live stream format", source: "kr.co.bugs.macOS", rate: 96000)
 
         state.handleActivity([])
-        expect("a pause keeps the reported rate", source: "kr.co.bugs.macOS", rate: 96000)
+        expect("a pause keeps the selection without requesting a rate", source: "kr.co.bugs.macOS", rate: nil)
 
         state.received(stream(21, "flac", 192000), live: true)
         state.handleActivity([tidal])
@@ -162,7 +169,48 @@ enum SelfTest {
         state.handleActivity([chrome])
         expect("a browser that reports nothing gets 48 kHz again", source: "browser", rate: 48000, depth: 24)
 
-        print(failures == 0 ? "All checks passed." : "\(failures) check(s) FAILED.")
+        // Regression: a stream announced by a silent helper is not a playback event.
+        state.handleActivity([])
+        state.received(stream(2, "aac ", 44100), live: true)
+        check("background queue never switches a silent output", state.lastRequest == nil && state.status == .idle)
+        state.handleActivity([chrome])
+        check("one process observation is still a blip", state.lastRequest == nil)
+        state.handleActivity([chrome])
+        check("confirmed playback uses the new queue", state.lastRequest?.rate == 44100)
+
+        let race = AppState(live: false)
+        race.autoSwitch = true
+        race.matchBitDepth = true
+        race.playerChanged("music", playing)
+        race.received(hiRes, live: true)
+        race.playerChanged("music", paused)
+        race.handleActivity([spotify])
+        race.playerChanged("music", NowPlaying(title: "second", artist: "a", isPlaying: true))
+        check("coming back to a new track never requests the previous 96 kHz", race.lastRequest == nil)
+        race.received(hiRes, live: false)
+        check("startup history cannot fill a pending track", race.lastRequest == nil)
+        race.received(cd, live: true)
+        check("current track uses its own format", race.lastRequest?.rate == 44100)
+        race.handleActivity([music])
+        race.playerChanged("music", paused)
+        race.received(hiRes, live: true)
+        check("a late log cannot restart a paused player", race.lastRequest == nil)
+        race.playerChanged("music", NowPlaying(title: "third", artist: "a", isPlaying: true))
+        check("format arriving before notification is retained", race.lastRequest?.rate == 96000)
+
+        let target = AudioDevice.Format(rate: 96000, bits: 24, channels: 2)
+        check("pending bit change is not settled", !target.confirmed(nominal: 96000,
+              physical: .init(rate: 96000, bits: 16, channels: 2)))
+        check("physical and nominal rates must agree", !target.confirmed(nominal: 44100, physical: target))
+        check("physical format must be readable", !target.confirmed(nominal: 96000, physical: nil))
+        check("a fully settled device is confirmed", target.confirmed(nominal: 96000, physical: target))
+        race.show(.init(id: 10, name: "DAC", rate: 96000, bits: 24, rates: [96000], physicalRate: 48000),
+                  settled: true)
+        check("nominal rate alone cannot light the matched badge", race.status == .mismatch)
+        check("out of range and incomplete logs are ignored",
+              TrackFormat.parse("fpfs_ReportAudioPlaybackThroughFigLog [SampleRate 999999999]") == nil &&
+              StreamFormat.parse("Creating AudioQueue with format:'aac '") == nil)
+        print(failures == 0 ? "All checks passed. (\(checks))" : "\(failures) check(s) FAILED.")
         return failures == 0
     }
 }

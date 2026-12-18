@@ -76,7 +76,7 @@ struct PopoverView: View {
             connector
             formatCard(
                 label: L("Output", "출력"),
-                rate: state.deviceRate,
+                rate: state.physicalRate ?? state.deviceRate,
                 detail: state.deviceBits.map { "\($0)-bit" } ?? "—",
                 caption: state.deviceName ?? L("No output device", "출력 장치 없음")
             )
@@ -192,7 +192,7 @@ struct PopoverView: View {
     }
 
     private func sourceRow(_ source: Source) -> some View {
-        let isActive = source.id == state.activeSourceID
+        let isActive = state.isFollowingPlayback && source.id == state.activeSourceID
         let isOpen = source.id == state.expandedSourceID
         return HStack(spacing: 8) {
             Circle()

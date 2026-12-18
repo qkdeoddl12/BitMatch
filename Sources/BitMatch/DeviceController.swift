@@ -25,6 +25,7 @@ final class DeviceController: @unchecked Sendable {
     // Touched only on `queue`.
     private var watched = AudioDeviceID(kAudioObjectUnknown)
     private var rateListener: AudioObjectPropertyListenerBlock?
+    private var watchedStream = AudioStreamID(kAudioObjectUnknown)
     private var activityTimer: DispatchSourceTimer?
 
     func start() {
@@ -56,28 +57,30 @@ final class DeviceController: @unchecked Sendable {
         queue.async { [self] in publish(settled: false) }
     }
 
-    /// Puts the default output device into the given format, then reports where it ended up.
-    /// Requests made while an earlier one is still waiting replace it, so skipping quickly
-    /// through tracks only ever switches to the track you land on.
-    func match(sampleRate: Double, bitDepth: Int) {
+    func cancelPending() {
+        latestRequest.withLock { $0 += 1 }
+    }
+
+    /// Never redirect an old request to the device that just became the default.
+    func match(sampleRate: Double, bitDepth: Int, on device: AudioDeviceID) {
         let mine = latestRequest.withLock { count -> Int in
             count += 1
             return count
         }
         queue.async { [self] in
             guard isLatest(mine) else { return }
-            if let device = AudioDevice.defaultOutputID(),
+            if device == AudioDevice.defaultOutputID(),
                let result = AudioDevice.apply(sampleRate: sampleRate, bitDepth: bitDepth, to: device),
                result.changing {
-                appLog.notice("switching output device to \(Int(result.target), privacy: .public) Hz")
-                // Core Audio applies format changes asynchronously; give the device time to get there.
-                let deadline = Date().addingTimeInterval(Self.settleTimeout)
-                while AudioDevice.nominalRate(device) != result.target, Date() < deadline, isLatest(mine) {
-                    Thread.sleep(forTimeInterval: 0.1)
+                appLog.notice("switching output device to \(Int(result.target.rate), privacy: .public) Hz")
+                let deadline = DispatchTime.now() + Self.settleTimeout
+                while isLatest(mine), DispatchTime.now() < deadline, device == AudioDevice.defaultOutputID() {
+                    if result.target.confirmed(nominal: AudioDevice.nominalRate(device),
+                                               physical: AudioDevice.outputFormat(device)) { break }
+                    Thread.sleep(forTimeInterval: 0.05)
                 }
             }
-            // A newer request will report for itself.
-            if isLatest(mine) { publish(settled: true) }
+            if isLatest(mine) { publish(settled: true, request: mine) }
         }
     }
 
@@ -85,17 +88,26 @@ final class DeviceController: @unchecked Sendable {
         latestRequest.withLock { $0 == request }
     }
 
-    private func publish(settled: Bool) {
+    private func publish(settled: Bool, request: Int? = nil) {
         let snapshot = AudioDevice.snapshot()
         watch(snapshot?.id)
-        DispatchQueue.main.async { self.onSnapshot?(snapshot, settled) }
+        DispatchQueue.main.async {
+            if let request, !self.isLatest(request) { return }
+            self.onSnapshot?(snapshot, settled)
+        }
     }
 
     /// Follows the sample rate of one device, so the UI stays right when something else changes it.
     private func watch(_ device: AudioDeviceID?) {
         let target = device ?? AudioDeviceID(kAudioObjectUnknown)
-        guard target != watched else { return }
+        let stream = device.flatMap(AudioDevice.outputStream) ?? AudioStreamID(kAudioObjectUnknown)
+        guard target != watched || stream != watchedStream else { return }
         var addr = AudioDevice.address(kAudioDevicePropertyNominalSampleRate)
+        var physical = AudioDevice.address(kAudioStreamPropertyPhysicalFormat)
+        if let rateListener, watchedStream != kAudioObjectUnknown {
+            AudioObjectRemovePropertyListenerBlock(watchedStream, &physical, queue, rateListener)
+        }
+        watchedStream = stream
         if let rateListener, watched != kAudioObjectUnknown {
             AudioObjectRemovePropertyListenerBlock(watched, &addr, queue, rateListener)
         }
@@ -105,8 +117,10 @@ final class DeviceController: @unchecked Sendable {
         let listener: AudioObjectPropertyListenerBlock = { [weak self] _, _ in
             self?.publish(settled: false)
         }
-        if AudioObjectAddPropertyListenerBlock(target, &addr, queue, listener) == noErr {
-            rateListener = listener
+        rateListener = listener
+        AudioObjectAddPropertyListenerBlock(target, &addr, queue, listener)
+        if stream != kAudioObjectUnknown {
+            AudioObjectAddPropertyListenerBlock(stream, &physical, queue, listener)
         }
     }
 }
