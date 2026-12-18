@@ -11,7 +11,7 @@ final class DeviceController: @unchecked Sendable {
     /// Called on the main queue when the default output device changes.
     var onDefaultDeviceChange: (() -> Void)?
     /// Called on the main queue every couple of seconds with the apps that are playing audio.
-    var onActivity: ((AudioDeviceID?, [AudioDevice.OutputProcess]) -> Void)?
+    var onActivity: ((AudioDeviceID?, AudioDevice.Activity) -> Void)?
     var onRestore: ((String, Bool) -> Void)?
 
     /// How often to look at which apps are playing. Also the unit of the "is it still playing" debounce.
@@ -30,6 +30,7 @@ final class DeviceController: @unchecked Sendable {
     private var activityTimer: DispatchSourceTimer?
     private var restore: RestoreSession?
     private var idleTicket: Int?
+    private var protectWork = true
 
     func start() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -52,10 +53,27 @@ final class DeviceController: @unchecked Sendable {
 
     private func reportActivity() {
         let device = AudioDevice.defaultOutputID()
-        let playing = AudioDevice.processesPlaying(on: device)
-        DispatchQueue.main.async { self.onActivity?(device, playing) }
+        let activity = AudioDevice.activity(on: device)
+        DispatchQueue.main.async { self.onActivity?(device, activity) }
         if watched != (device ?? kAudioObjectUnknown) { publish(settled: false) }
-        checkRestore(device: device, noProcesses: playing.isEmpty)
+        checkRestore(device: device, noProcesses: activity.outputs.isEmpty && !activity.unavailable &&
+                     (!protectWork || activity.protection == nil))
+    }
+
+    /// Re-check between polls, including before each individual hardware write.
+    private func mayWrite(_ device: AudioDeviceID, request: Int, idle: Bool = false) -> Bool {
+        guard isLatest(request) else { return false }
+        if protectWork || idle {
+            let activity = AudioDevice.activity(on: device)
+            if protectWork && activity.protection != nil {
+                DispatchQueue.main.async { self.onActivity?(device, activity) }
+                return false
+            }
+            if idle && (activity.unavailable || !activity.outputs.isEmpty || !AudioDevice.isIdle(device)) {
+                return false
+            }
+        }
+        return isLatest(request) && device == AudioDevice.defaultOutputID()
     }
 
     /// Re-reads the device without changing it.
@@ -72,9 +90,10 @@ final class DeviceController: @unchecked Sendable {
 
     /// Only a real pause arms the timer. A device change, a manual disable or a missing
     /// track format must never restore through the wrong profile.
-    func cancelPending(idle: Bool = false, restoreAfter delay: DeviceProfile.Restore = .off) {
+    func cancelPending(protect: Bool = true, idle: Bool = false, restoreAfter delay: DeviceProfile.Restore = .off) {
         let mine = nextTicket()
         queue.async { [self] in
+            protectWork = protect
             if delay == .off { restore = nil }
             restore?.delay = delay
             guard isLatest(mine) else { return }
@@ -97,11 +116,11 @@ final class DeviceController: @unchecked Sendable {
         restore = nil
         guard session.owns(device: device, uid: AudioDevice.uid(device), current: AudioDevice.outputFormat(device)),
               session.written.rate == AudioDevice.nominalRate(device),
-              AudioDevice.processesPlaying(on: device).isEmpty, isLatest(mine) else { return }
+              mayWrite(device, request: mine, idle: true) else { return }
         let original = session.original
         let change = AudioDevice.apply(sampleRate: original.rate, bitDepth: original.bits,
                                        minimum: original.bits, to: device, uid: session.uid,
-                                       fixed: true, restoring: session)
+                                       fixed: true, restoring: session) { mayWrite(device, request: mine, idle: true) }
         let success = change != nil && waitFor(original, device: device, request: mine)
         guard isLatest(mine) else { return }
         publish(settled: true, request: mine)
@@ -124,10 +143,11 @@ final class DeviceController: @unchecked Sendable {
     }
 
     func match(_ request: OutputRequest, on device: AudioDeviceID, uid: String,
-               restoreAfter delay: DeviceProfile.Restore) {
+               restoreAfter delay: DeviceProfile.Restore, protect: Bool) {
         let mine = nextTicket()
         queue.async { [self] in
             guard isLatest(mine) else { return }
+            protectWork = protect
             idleTicket = nil
             restore?.quietSince = nil
             if delay == .off { restore = nil }
@@ -145,7 +165,7 @@ final class DeviceController: @unchecked Sendable {
             guard isLatest(mine) else { return }
             let result = AudioDevice.apply(sampleRate: request.rate, bitDepth: request.depth,
                                            minimum: request.minimum, to: device, uid: uid,
-                                           fixed: request.fixed)
+                                           fixed: request.fixed) { mayWrite(device, request: mine) }
             if let result, result.changing {
                 appLog.notice("switching output device to \(Int(result.target.rate), privacy: .public) Hz")
                 if waitFor(result.target, device: device, request: mine),

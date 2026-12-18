@@ -150,7 +150,8 @@ enum AudioDevice {
 
     static func apply(sampleRate wanted: Double, bitDepth: Int, minimum: Int,
                       to device: AudioDeviceID, uid expectedUID: String, fixed: Bool,
-                      restoring session: RestoreSession? = nil) -> ApplyResult? {
+                      restoring session: RestoreSession? = nil,
+                      permission: () -> Bool) -> ApplyResult? {
         guard let rate = bestRate(for: wanted, among: availableRates(device)),
               (!fixed || rate == wanted) else { return nil }
         guard let stream = outputStream(device), let current = physicalFormat(stream),
@@ -179,11 +180,12 @@ enum AudioDevice {
         let matches = pool.filter { $0.mBitsPerChannel == bits }
         if (current.mSampleRate != rate || current.mBitsPerChannel != bits),
            var format = matches.first(where: { $0.mFormatFlags == current.mFormatFlags }) ?? matches.first {
+            guard permission(), device == defaultOutputID(), uid(device) == expectedUID else { return nil }
             format.mSampleRate = rate
             changing = set(stream, address(kAudioStreamPropertyPhysicalFormat), format)
         }
         if device == defaultOutputID(), uid(device) == expectedUID,
-           nominalRate(device) != rate, set(device, address(kAudioDevicePropertyNominalSampleRate), rate) {
+           nominalRate(device) != rate, permission(), set(device, address(kAudioDevicePropertyNominalSampleRate), rate) {
             changing = true
         }
         return ApplyResult(target: target, changing: changing)
@@ -196,24 +198,39 @@ enum AudioDevice {
         var pid: pid_t
     }
 
-    /// Processes that have an active output stream right now. When `device` is given, processes
-    /// that are playing to some other device are left out.
-    static func processesPlaying(on device: AudioDeviceID?) -> [OutputProcess] {
+    struct Activity {
+        var outputs: [OutputProcess] = []
+        var hasInput = false
+        var unavailable = false
+
+        var protection: WorkProtection? {
+            if unavailable { return .unavailable }
+            if hasInput { return .input }
+            return outputs.compactMap { WorkProtection.reason(bundle: $0.bundleID) }.first
+        }
+    }
+
+    /// Query running flags only. An input can use a different device from the selected output.
+    static func activity(on device: AudioDeviceID?) -> Activity {
         let system = AudioObjectID(kAudioObjectSystemObject)
-        return array(system, address(kAudioHardwarePropertyProcessObjectList), of: AudioObjectID.self)
-            .compactMap { process in
-                guard value(process, address(kAudioProcessPropertyIsRunningOutput), initial: UInt32(0)) == 1,
-                      let bundle = string(process, kAudioProcessPropertyBundleID), !bundle.isEmpty
-                else { return nil }
-                if let device {
-                    let used = array(process,
-                                     address(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput),
-                                     of: AudioObjectID.self)
-                    if !used.isEmpty, !used.contains(device) { return nil }
-                }
-                let pid = value(process, address(kAudioProcessPropertyPID), initial: pid_t(0)) ?? 0
-                return OutputProcess(bundleID: bundle, pid: pid)
+        let list = array(system, address(kAudioHardwarePropertyProcessObjectList), of: AudioObjectID.self)
+        var result = Activity(unavailable: list.isEmpty)
+        for process in list {
+            if !result.hasInput {
+                result.hasInput = value(process, address(kAudioProcessPropertyIsRunningInput), initial: UInt32(0)) == 1
             }
+            guard value(process, address(kAudioProcessPropertyIsRunningOutput), initial: UInt32(0)) == 1
+            else { continue }
+            if let device {
+                let used = array(process, address(kAudioProcessPropertyDevices, scope: kAudioObjectPropertyScopeOutput),
+                                 of: AudioObjectID.self)
+                if !used.isEmpty, !used.contains(device) { continue }
+            }
+            let bundle = string(process, kAudioProcessPropertyBundleID) ?? ""
+            let pid = value(process, address(kAudioProcessPropertyPID), initial: pid_t(0)) ?? 0
+            result.outputs.append(OutputProcess(bundleID: bundle, pid: pid))
+        }
+        return result
     }
 
     // MARK: Snapshot

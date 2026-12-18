@@ -225,8 +225,54 @@ enum SelfTest {
         check("duplicate format cannot authorize the next track", fast.lastRequest == nil)
         checkProfiles(check)
         checkRestore(check)
+        checkProtection(check)
         print(failures == 0 ? "All checks passed. (\(checks))" : "\(failures) check(s) FAILED.")
         return failures == 0
+    }
+
+    private static func checkProtection(_ check: (String, Bool) -> Void) {
+        let s = AppState(live: false)
+        var usb = AudioDevice.Snapshot(id: 3, name: "USB", rate: 48000, bits: 24, rates: [44100, 48000],
+                                       physicalRate: 48000, uid: "port", transport: kAudioDeviceTransportTypeUSB)
+        s.show(usb, settled: false)
+        let player = AudioDevice.OutputProcess(bundleID: "com.spotify.client", pid: 77)
+        let zoom = AudioDevice.OutputProcess(bundleID: "us.zoom.xos.helper", pid: 78)
+        let activity = AudioDevice.Activity(outputs: [player, zoom])
+        check("Zoom helper protects muted calls", activity.protection == .meeting)
+        check("unrelated bundle cannot trigger studio protection", WorkProtection.reason(bundle: "com.apple.logic100") == nil)
+        check("Logic protects mixes", WorkProtection.reason(bundle: "com.apple.logic10") == .studio)
+        check("capture without any output is protected", AudioDevice.Activity(hasInput: true).protection == .input)
+        check("missing process list blocks writes", AudioDevice.Activity(unavailable: true).protection == .unavailable)
+        s.handleActivity([player])
+        check("Spotify preset identified", s.lastRequest?.rate == 44100 && s.formatOrigin == L("Preset · unverified", "지정 값 · 원본 미확인"))
+        s.handleActivity([player], protection: activity.protection)
+        check("call cancels pending playback", !s.canSwitch && s.lastRequest == nil && s.protected)
+        s.handleActivity([player], protection: .input)
+        check("protection survives change of reason", s.lastRequest == nil && s.protected)
+        s.handleActivity([player])
+        check("after call resumes current playback", s.lastRequest?.rate == 44100 && !s.protected)
+        s.handleActivity([player], protection: .studio)
+        s.protectWork = false
+        check("protection opt out works", s.canSwitch && s.lastRequest != nil)
+        s.protectWork = true
+        check("protection opt in cancels again", !s.canSwitch && s.lastRequest == nil)
+        s.handleActivity([])
+        check("no playback when protection ends never requests output", s.lastRequest == nil)
+        for i in 0..<25 {
+            usb.physicalRate = i.isMultiple(of: 2) ? 44100 : 48000
+            s.show(usb, settled: true)
+            s.show(usb, settled: false)
+        }
+        check("history capped at 20 with confirmed changes first", s.history.count == 20 && s.history.first?.to == 44100)
+        s.clearHistory()
+        usb.uid = "other"
+        usb.physicalRate = 48000
+        s.show(usb, settled: true)
+        check("switching devices is not a format change", s.history.isEmpty)
+        usb.bits = 32
+        s.show(usb, settled: false)
+        s.show(usb, settled: true)
+        check("depth-only change recorded exactly once", s.history.count == 1 && s.history.first?.after == 32)
     }
 
     private static func checkProfiles(_ check: (String, Bool) -> Void) {

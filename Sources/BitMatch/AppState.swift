@@ -39,7 +39,20 @@ final class AppState: ObservableObject {
     @Published private(set) var activeStream: StreamFormat?
     /// The source whose rule picker is open in the popover.
     @Published var expandedSourceID: String?
-    @Published var showProfile = false
+    enum Panel { case apps, profile, diagnostics }
+    @Published var panel = Panel.apps
+    @Published private(set) var protectionReason: WorkProtection?
+    @Published private(set) var audibleApps: [String] = []
+    @Published private(set) var history: [OutputChange] = []
+    @Published var protectWork = true {
+        didSet {
+            if live { UserDefaults.standard.set(protectWork, forKey: "protectWork") }
+            applyActive()
+        }
+    }
+    var protected: Bool { protectWork && protectionReason != nil }
+    func clearHistory() { history = [] }
+
 
     // Output device
     @Published private(set) var deviceName: String?
@@ -62,7 +75,7 @@ final class AppState: ObservableObject {
         }
     }
     var matchBitDepth: Bool { profile.depth != .keep }
-    var canSwitch: Bool { autoSwitch && profile.mode != .monitor }
+    var canSwitch: Bool { autoSwitch && profile.mode != .monitor && !protected }
 
     @Published var menuBarStyle: MenuBarStyle {
         didSet {
@@ -119,6 +132,7 @@ final class AppState: ObservableObject {
         menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .iconAndRate
         guard live else { return }
 
+        protectWork = defaults.object(forKey: "protectWork") as? Bool ?? true
         let savedRules = defaults.dictionary(forKey: "sourceRules") as? [String: String] ?? [:]
         let savedNames = defaults.dictionary(forKey: "sourceNames") as? [String: String] ?? [:]
         legacyRules = savedRules.compactMapValues(SourceRule.init(storage:))
@@ -151,7 +165,7 @@ final class AppState: ObservableObject {
         devices.onActivity = { [weak self] device, processes in
             Task { @MainActor in
                 guard let self, let device, self.deviceID == device else { return }
-                self.handleActivity(processes)
+                self.handleActivity(processes.outputs, protection: processes.protection)
             }
         }
         devices.onRestore = { [weak self] uid, restored in
@@ -331,7 +345,9 @@ final class AppState: ObservableObject {
         }
     }
 
-    func handleActivity(_ processes: [AudioDevice.OutputProcess]) {
+    func handleActivity(_ processes: [AudioDevice.OutputProcess], protection: WorkProtection? = nil) {
+        let wasProtected = protected
+        if protectionReason != protection { protectionReason = protection }
         var playingNow = Set<String>()
         var pidsNow: [String: Set<pid_t>] = [:]
         func heard(_ id: String, from pid: pid_t) {
@@ -342,6 +358,7 @@ final class AppState: ObservableObject {
         let helperPIDs = Set(processes.filter { Source.isSharedWebHelper($0.bundleID) }.map(\.pid))
         helperOwners = helperOwners.filter { helperPIDs.contains($0.key) }
         for process in processes {
+            guard !process.bundleID.isEmpty else { continue }
             var processBundle = process.bundleID
             if Source.isSharedWebHelper(processBundle) {
                 // Safari's sound and a video inside a chat app come from the same kind of helper,
@@ -385,11 +402,14 @@ final class AppState: ObservableObject {
                 && source.defaultRule == .ignore && rule(for: source) == .ignore && expandedSourceID != source.id
         }
         if found != sources { sources = found }
+        let names = found.filter { playingNow.contains($0.id) }.map(\.name)
+        if names != audibleApps { audibleApps = names }
         for source in sources {
             streak[source.id] = playingNow.contains(source.id) ? (streak[source.id] ?? 0) + 1 : 0
         }
-        // The same app may have moved on to a stream with another format.
-        if !reevaluate() { refreshRequest() }
+        if !reevaluate() {
+            if wasProtected != protected { applyActive() } else { refreshRequest() }
+        }
     }
 
     /// Looks up the owner once per helper, for as long as that helper keeps playing.
@@ -415,6 +435,12 @@ final class AppState: ObservableObject {
 
     func show(_ snapshot: AudioDevice.Snapshot?, settled: Bool) {
         let changed = deviceID != snapshot?.id || deviceUID != snapshot?.uid
+        if !changed, let old = physicalRate, let oldBits = deviceBits,
+           let next = snapshot?.physicalRate, let nextBits = snapshot?.bits,
+           old != next || oldBits != nextBits {
+            let event = OutputChange(device: deviceName ?? "—", from: old, before: oldBits, to: next, after: nextBits)
+            history = [event] + history.prefix(19)
+        }
         deviceID = snapshot?.id
         deviceName = snapshot?.name
         deviceRate = snapshot?.rate
@@ -440,6 +466,8 @@ final class AppState: ObservableObject {
         activeStream = nil
         lastRequest = nil
         streak.removeAll()
+        audibleApps = []
+        protectionReason = nil
         sourcePIDs.removeAll()
         audibleSince.removeAll()
         graceUntil.removeAll()
@@ -555,6 +583,32 @@ final class AppState: ObservableObject {
         return L("Set per app below", "아래에서 앱별 설정")
     }
 
+    var formatOrigin: String {
+        guard isFollowingPlayback, sourceRate != nil else { return L("Waiting", "재생 대기") }
+        if followedTrack != nil { return L("Track report", "곡 정보") }
+        if activeStream != nil { return L("App report", "앱 보고 값") }
+        return L("Preset · unverified", "지정 값 · 원본 미확인")
+    }
+
+    var qualityNote: String {
+        if protected, let reason = protectionReason { return reason.message }
+        guard isFollowingPlayback, let sourceRate else { return L("Waiting for audio.", "재생 정보를 기다리고 있습니다.") }
+        guard let physicalRate, let deviceRate else { return L("Output unconfirmed.", "실제 출력을 확인할 수 없습니다.") }
+        if physicalRate != deviceRate || sourceRate != physicalRate {
+            return L("Rate conversion is possible.", "재생 중 샘플레이트가 변환될 수 있습니다.")
+        }
+        if let track = followedTrack, track.bitDepth > (deviceBits ?? 0) {
+            return L("Output depth is low or unknown.", "출력 비트뎁스가 낮거나 확인되지 않았습니다.")
+        }
+        if audibleApps.count > 1 {
+            return L("Multiple apps may be mixed.", "여러 앱의 소리가 섞일 수 있습니다.")
+        }
+        if followedTrack == nil && activeStream == nil {
+            return L("Output matches a preset. Track format unknown.", "지정 값과 일치합니다. 원본 형식은 알 수 없습니다.")
+        }
+        return L("Rates agree. Bit-perfect playback is unverified.", "샘플레이트가 같습니다. 비트 퍼펙트 여부는 알 수 없습니다.")
+    }
+
     var activeNowPlaying: NowPlaying? {
         guard let id = activeSourceID, let info = nowPlaying[id], info.title != nil else { return nil }
         return info
@@ -574,6 +628,7 @@ final class AppState: ObservableObject {
     var statusLabel: String {
         switch status {
         case .idle:
+            if protected { return L("Protected", "작업 보호 중") }
             if !canSwitch { return L("Monitor", "표시만") }
             return L("Idle", "대기 중")
         case .switching: return L("Switching", "전환 중")
@@ -670,7 +725,7 @@ final class AppState: ObservableObject {
         guard live else { return }
         guard let request = lastRequest, let deviceID, let deviceUID else {
             let allowRestore = canSwitch && profile.restore != .off && deviceUID != nil
-            devices.cancelPending(idle: allowRestore && !isFollowingPlayback,
+            devices.cancelPending(protect: protectWork, idle: allowRestore && !isFollowingPlayback,
                                   restoreAfter: allowRestore ? profile.restore : .off)
             isSwitching = false
             devices.refresh()
@@ -682,7 +737,7 @@ final class AppState: ObservableObject {
             """)
         isSwitching = true
         restoreProblem = nil
-        devices.match(request, on: deviceID, uid: deviceUID, restoreAfter: profile.restore)
+        devices.match(request, on: deviceID, uid: deviceUID, restoreAfter: profile.restore, protect: protectWork)
     }
 
     func updateProfile(_ change: (inout DeviceProfile) -> Void) {
@@ -754,6 +809,8 @@ extension AppState {
             state.deviceBits = 24
         }
         state.physicalRate = state.deviceRate
+        state.audibleApps = [state.sourceLabel]
+        state.history = [OutputChange(device: "USB DAC", from: 48000, before: 24, to: state.deviceRate!, after: 24)]
         return state
     }
 }

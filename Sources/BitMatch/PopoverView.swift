@@ -43,15 +43,20 @@ struct PopoverView: View {
             if let problem = state.restoreProblem {
                 notice(problem, symbol: "arrow.uturn.backward.circle")
             }
-            SegmentedPicker(options: [(false, L("Playback apps", "재생 앱")),
-                                      (true, L("Output profile", "장치 프로필"))],
-                            selection: $state.showProfile)
-            if state.showProfile {
-                ProfileView(state: state)
-            } else if state.sources.count > 6 {
-                ScrollView { sourceList }.frame(height: 182)
-            } else {
-                sourceList
+            SegmentedPicker(options: [(.apps, L("Apps", "재생 앱")), (.profile, L("Profile", "장치")),
+                                      (.diagnostics, L("Diagnostics", "진단"))], selection: $state.panel)
+            if state.protected, state.panel != .diagnostics, let reason = state.protectionReason {
+                notice(reason.message, symbol: "shield.fill")
+            }
+            switch state.panel {
+            case .diagnostics: DiagnosticsView(state: state)
+            case .profile: ProfileView(state: state)
+            case .apps:
+                if state.sources.count > 6 {
+                    ScrollView { sourceList }.frame(height: 182)
+                } else {
+                    sourceList
+                }
             }
             Divider()
             settings
