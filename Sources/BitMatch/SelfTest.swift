@@ -1,3 +1,4 @@
+import CoreAudio
 import Foundation
 
 /// `BitMatch --selftest` feeds made-up playback events through the source-selection logic and
@@ -14,7 +15,7 @@ enum SelfTest {
         }
         let state = AppState(live: false)
         state.autoSwitch = true
-        state.matchBitDepth = true
+        state.updateProfile { $0.depth = .track }
 
         func expect(_ step: String, source: String?, rate: Double?, depth: Int? = nil) {
             checks += 1
@@ -104,7 +105,7 @@ enum SelfTest {
         state.playerChanged("spotify", playing)
         expect("a changed preset is used", source: "spotify", rate: 88200, depth: 24)
 
-        state.matchBitDepth = false
+        state.updateProfile { $0.depth = .keep }
         expect("bit depth matching off keeps the device's depth", source: "spotify", rate: 88200, depth: 0)
 
         state.autoSwitch = false
@@ -112,7 +113,7 @@ enum SelfTest {
 
         // Other players and the stream formats they report.
         state.autoSwitch = true
-        state.matchBitDepth = true
+        state.updateProfile { $0.depth = .track }
         state.playerChanged("spotify", paused)
         state.handleActivity([])
         expect("with everything quiet the last source stays", source: "browser", rate: nil)
@@ -180,7 +181,7 @@ enum SelfTest {
 
         let race = AppState(live: false)
         race.autoSwitch = true
-        race.matchBitDepth = true
+        race.updateProfile { $0.depth = .track }
         race.playerChanged("music", playing)
         race.received(hiRes, live: true)
         race.playerChanged("music", paused)
@@ -192,11 +193,16 @@ enum SelfTest {
         race.received(cd, live: true)
         check("current track uses its own format", race.lastRequest?.rate == 44100)
         race.handleActivity([music])
-        race.playerChanged("music", paused)
+        race.playerChanged("music", NowPlaying(title: "second", artist: "a", isPlaying: false))
         race.received(hiRes, live: true)
         check("a late log cannot restart a paused player", race.lastRequest == nil)
         race.playerChanged("music", NowPlaying(title: "third", artist: "a", isPlaying: true))
         check("format arriving before notification is retained", race.lastRequest?.rate == 96000)
+
+        race.playerChanged("music", paused)
+        race.received(hiRes, live: true)
+        race.playerChanged("music", NowPlaying(title: "another", artist: "a", isPlaying: true))
+        check("a pause with changed metadata can be followed by format first", race.lastRequest?.rate == 96000)
 
         let target = AudioDevice.Format(rate: 96000, bits: 24, channels: 2)
         check("pending bit change is not settled", !target.confirmed(nominal: 96000,
@@ -204,13 +210,127 @@ enum SelfTest {
         check("physical and nominal rates must agree", !target.confirmed(nominal: 44100, physical: target))
         check("physical format must be readable", !target.confirmed(nominal: 96000, physical: nil))
         check("a fully settled device is confirmed", target.confirmed(nominal: 96000, physical: target))
-        race.show(.init(id: 10, name: "DAC", rate: 96000, bits: 24, rates: [96000], physicalRate: 48000),
+        race.show(.init(id: 10, name: "DAC", rate: 96000, bits: 24, rates: [96000], physicalRate: 48000, uid: "race-dac", transport: kAudioDeviceTransportTypeUSB),
                   settled: true)
+        race.handleActivity([music])
         check("nominal rate alone cannot light the matched badge", race.status == .mismatch)
         check("out of range and incomplete logs are ignored",
               TrackFormat.parse("fpfs_ReportAudioPlaybackThroughFigLog [SampleRate 999999999]") == nil &&
               StreamFormat.parse("Creating AudioQueue with format:'aac '") == nil)
+        let fast = AppState(live: false)
+        fast.playerChanged("music", playing)
+        fast.received(hiRes, live: true)
+        fast.received(hiRes, live: true)
+        fast.playerChanged("music", NowPlaying(title: "skip", artist: "a", isPlaying: true))
+        check("duplicate format cannot authorize the next track", fast.lastRequest == nil)
+        checkProfiles(check)
+        checkRestore(check)
         print(failures == 0 ? "All checks passed. (\(checks))" : "\(failures) check(s) FAILED.")
         return failures == 0
+    }
+
+    private static func checkProfiles(_ check: (String, Bool) -> Void) {
+        let state = AppState(live: false)
+        let usb = AudioDevice.Snapshot(id: 5, name: "Output", rate: 48000, bits: 24,
+                                       rates: [44100, 48000, 96000], physicalRate: 48000,
+                                       uid: "usb-a", transport: kAudioDeviceTransportTypeUSB)
+        var other = usb
+        other.id = 6
+        other.uid = "usb-b"
+        let cd = TrackFormat(codec: "qlac", rendition: "Lossless", sampleRate: 44100, bitDepth: 16)
+        let high = TrackFormat(codec: "qlac", rendition: "Lossless", sampleRate: 44100, bitDepth: 24)
+        state.show(usb, settled: true)
+        check("USB defaults to smart depth and 30 seconds", state.profile == DeviceProfile())
+        state.received(cd, live: true)
+        check("Smart prefers 24 for CD", state.lastRequest?.depth == 24 && state.lastRequest?.minimum == 16)
+        state.received(high, live: true)
+        check("Smart keeps 24 for a 24-bit track", state.lastRequest?.depth == 24 && state.lastRequest?.minimum == 24)
+        var failed = usb
+        failed.rate = 44100
+        failed.physicalRate = 44100
+        failed.channels = 2
+        failed.bits = 16
+        failed.expected = .init(rate: 44100, bits: 24, channels: 2)
+        state.received(cd, live: true)
+        state.show(failed, settled: true)
+        check("a rejected Smart depth is visible", state.status == .mismatch)
+        failed.expected = .init(rate: 44100, bits: 16, channels: 2)
+        state.show(failed, settled: true)
+        check("a confirmed 16-bit fallback can carry a CD", state.status == .matched)
+        check("Smart preserves higher precision", DeviceProfile.Depth.smart.preferred(source: 32) == 32)
+        state.updateProfile { $0.depth = .track }
+        state.received(cd, live: true)
+        check("Track requests the original 16 bits", state.lastRequest?.depth == 16)
+        state.updateProfile { $0.depth = .keep }
+        check("Keep leaves bit depth untouched", state.lastRequest?.depth == 0)
+        state.updateProfile { $0.mode = .fixed; $0.fixedRate = 48000; $0.restore = .short }
+        check("fixed rate is an exact request", state.lastRequest?.rate == 48000 && state.lastRequest?.fixed == true)
+        state.updateProfile { $0.fixedRate = 192000 }
+        check("unavailable fixed rate never falls back silently", state.lastRequest == nil)
+        state.updateProfile { $0.fixedRate = 48000 }
+        state.setRule(.fixed(88200), for: .spotify)
+        state.show(other, settled: true)
+        check("hot-plug waits for fresh playback", state.lastRequest == nil && state.activeSourceID == nil)
+        check("same name with a different UID is a new profile",
+              state.profile == DeviceProfile() && state.rule(for: .spotify) == .fixed(44100))
+        var reconnected = usb
+        reconnected.id = 9
+        state.show(reconnected, settled: true)
+        check("reconnection reloads the original profile by UID",
+              state.profile.mode == .fixed && state.profile.depth == .keep &&
+              state.profile.restore == .short && state.rule(for: .spotify) == .fixed(88200))
+        state.updateProfile { $0.mode = .monitor }
+        state.received(high, live: true)
+        check("monitor displays the track without a request", state.lastRequest == nil && state.sourceRate == 44100)
+        state.autoSwitch = false
+        state.updateProfile { $0.mode = .follow }
+        check("global off overrides the device", state.lastRequest == nil)
+        state.show(nil, settled: false)
+        check("unplug clears pending format", state.lastRequest == nil && state.deviceUID == nil)
+        let passive: [UInt32] = [kAudioDeviceTransportTypeHDMI, kAudioDeviceTransportTypeDisplayPort,
+                                kAudioDeviceTransportTypeBuiltIn, kAudioDeviceTransportTypeVirtual,
+                                kAudioDeviceTransportTypeAggregate, kAudioDeviceTransportTypeAirPlay,
+                                kAudioDeviceTransportTypeBluetooth, kAudioDeviceTransportTypeBluetoothLE]
+        check("displays, internal, wireless and virtual outputs start in monitor mode",
+              passive.allSatisfy { DeviceProfile.initial(transport: $0, legacyDepth: nil).mode == .monitor })
+        check("preserve an explicit depth setting from 0.2",
+              DeviceProfile.initial(transport: nil, legacyDepth: false).depth == .keep &&
+              DeviceProfile.initial(transport: nil, legacyDepth: true).depth == .track)
+        check("legacy source presets remain the fallback",
+              DeviceProfile().rule(for: .spotify, legacy: ["spotify": .fixed(96000)]) == .fixed(96000))
+        check("missing UID cannot write a persistent profile",
+              ProfileLibrary().profile(uid: nil, transport: nil).mode == .monitor)
+        check("16-bit-only DAC can still play a CD in Smart mode",
+              AudioDevice.chooseDepth(preferred: 24, minimum: 16, current: 16, supported: [16]) == 16)
+        check("no 24-bit to 16-bit downgrade",
+              AudioDevice.chooseDepth(preferred: 24, minimum: 24, current: 16, supported: [16]) == nil)
+        check("32-bit carrier is allowed",
+              AudioDevice.chooseDepth(preferred: 24, minimum: 24, current: 32, supported: [16, 32]) == 32)
+        check("Keep never silently substitutes a different depth",
+              AudioDevice.chooseDepth(preferred: 0, minimum: 16, current: 24, supported: [16, 32]) == nil)
+        check("a valid exact rate beats multiples",
+              AudioDevice.bestRate(for: 44100, among: [44100, 48000, 88200]) == 44100)
+    }
+
+    private static func checkRestore(_ check: (String, Bool) -> Void) {
+        let original = AudioDevice.Format(rate: 48000, bits: 32, channels: 2)
+        let cd = AudioDevice.Format(rate: 44100, bits: 24, channels: 2)
+        let high = AudioDevice.Format(rate: 96000, bits: 24, channels: 2)
+        let first = RestoreSession.recording(nil, device: 5, uid: "usb", before: original, after: cd, delay: .normal)
+        guard var next = RestoreSession.recording(first, device: 5, uid: "usb", before: cd, after: high, delay: .normal)
+        else { check("a real switch creates a restore session", false); return }
+        check("two tracks retain the pre-session format", next.original == original && next.written == high)
+        check("restore waits the entire interval", !next.ready(at: 100, silent: true) && !next.ready(at: 129, silent: true))
+        check("another app interrupts the countdown", !next.ready(at: 130, silent: false) && !next.ready(at: 140, silent: true))
+        check("restoration is due after uninterrupted silence", next.ready(at: 170, silent: true))
+        check("a user change revokes the restore", !next.owns(device: 5, uid: "usb", current: cd))
+        check("device ID reuse cannot restore a different DAC", !next.owns(device: 5, uid: "other", current: high))
+        check("a disconnected device cannot be restored", !next.owns(device: nil, uid: nil, current: nil))
+        check("a subsequent change after manual control gets a fresh baseline",
+              RestoreSession.recording(next, device: 5, uid: "usb", before: cd, after: high, delay: .normal)?.original == cd)
+        check("disabling restore clears the baseline",
+              RestoreSession.recording(first, device: 5, uid: "usb", before: cd, after: high, delay: .off) == nil)
+        check("returning to the pre-session format cancels the restore",
+              RestoreSession.recording(first, device: 5, uid: "usb", before: cd, after: original, delay: .normal) == nil)
     }
 }

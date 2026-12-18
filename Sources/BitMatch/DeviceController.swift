@@ -11,7 +11,8 @@ final class DeviceController: @unchecked Sendable {
     /// Called on the main queue when the default output device changes.
     var onDefaultDeviceChange: (() -> Void)?
     /// Called on the main queue every couple of seconds with the apps that are playing audio.
-    var onActivity: (([AudioDevice.OutputProcess]) -> Void)?
+    var onActivity: ((AudioDeviceID?, [AudioDevice.OutputProcess]) -> Void)?
+    var onRestore: ((String, Bool) -> Void)?
 
     /// How often to look at which apps are playing. Also the unit of the "is it still playing" debounce.
     private static let activityInterval: TimeInterval = 2
@@ -27,6 +28,8 @@ final class DeviceController: @unchecked Sendable {
     private var rateListener: AudioObjectPropertyListenerBlock?
     private var watchedStream = AudioStreamID(kAudioObjectUnknown)
     private var activityTimer: DispatchSourceTimer?
+    private var restore: RestoreSession?
+    private var idleTicket: Int?
 
     func start() {
         let timer = DispatchSource.makeTimerSource(queue: queue)
@@ -48,8 +51,11 @@ final class DeviceController: @unchecked Sendable {
     }
 
     private func reportActivity() {
-        let playing = AudioDevice.processesPlaying(on: AudioDevice.defaultOutputID())
-        DispatchQueue.main.async { self.onActivity?(playing) }
+        let device = AudioDevice.defaultOutputID()
+        let playing = AudioDevice.processesPlaying(on: device)
+        DispatchQueue.main.async { self.onActivity?(device, playing) }
+        if watched != (device ?? kAudioObjectUnknown) { publish(settled: false) }
+        checkRestore(device: device, noProcesses: playing.isEmpty)
     }
 
     /// Re-reads the device without changing it.
@@ -57,30 +63,100 @@ final class DeviceController: @unchecked Sendable {
         queue.async { [self] in publish(settled: false) }
     }
 
-    func cancelPending() {
-        latestRequest.withLock { $0 += 1 }
-    }
-
-    /// Never redirect an old request to the device that just became the default.
-    func match(sampleRate: Double, bitDepth: Int, on device: AudioDeviceID) {
-        let mine = latestRequest.withLock { count -> Int in
+    private func nextTicket() -> Int {
+        latestRequest.withLock { count -> Int in
             count += 1
             return count
         }
+    }
+
+    /// Only a real pause arms the timer. A device change, a manual disable or a missing
+    /// track format must never restore through the wrong profile.
+    func cancelPending(idle: Bool = false, restoreAfter delay: DeviceProfile.Restore = .off) {
+        let mine = nextTicket()
+        queue.async { [self] in
+            if delay == .off { restore = nil }
+            restore?.delay = delay
+            guard isLatest(mine) else { return }
+            idleTicket = idle ? mine : nil
+            restore?.quietSince = nil
+        }
+    }
+
+    private func checkRestore(device: AudioDeviceID?, noProcesses: Bool) {
+        guard var session = restore, let mine = idleTicket, isLatest(mine) else { return }
+        guard let device, session.device == device, AudioDevice.uid(device) == session.uid else {
+            restore = nil
+            return
+        }
+        let ready = session.ready(at: ProcessInfo.processInfo.systemUptime,
+                                  silent: noProcesses && AudioDevice.isIdle(device))
+        restore = session
+        guard ready, isLatest(mine) else { return }
+        // Consume once. If an external change won the race, never undo it or retry.
+        restore = nil
+        guard session.owns(device: device, uid: AudioDevice.uid(device), current: AudioDevice.outputFormat(device)),
+              session.written.rate == AudioDevice.nominalRate(device),
+              AudioDevice.processesPlaying(on: device).isEmpty, isLatest(mine) else { return }
+        let original = session.original
+        let change = AudioDevice.apply(sampleRate: original.rate, bitDepth: original.bits,
+                                       minimum: original.bits, to: device, uid: session.uid,
+                                       fixed: true, restoring: session)
+        let success = change != nil && waitFor(original, device: device, request: mine)
+        guard isLatest(mine) else { return }
+        publish(settled: true, request: mine)
+        let uid = session.uid
+        DispatchQueue.main.async {
+            if self.isLatest(mine) { self.onRestore?(uid, success) }
+        }
+    }
+
+    private func waitFor(_ target: AudioDevice.Format, device: AudioDeviceID, request: Int) -> Bool {
+        let deadline = DispatchTime.now() + Self.settleTimeout
+        repeat {
+            guard device == AudioDevice.defaultOutputID() else { return false }
+            if target.confirmed(nominal: AudioDevice.nominalRate(device),
+                                physical: AudioDevice.outputFormat(device)) { return true }
+            if !isLatest(request) { break }
+            Thread.sleep(forTimeInterval: 0.05)
+        } while DispatchTime.now() < deadline
+        return false
+    }
+
+    func match(_ request: OutputRequest, on device: AudioDeviceID, uid: String,
+               restoreAfter delay: DeviceProfile.Restore) {
+        let mine = nextTicket()
         queue.async { [self] in
             guard isLatest(mine) else { return }
-            if device == AudioDevice.defaultOutputID(),
-               let result = AudioDevice.apply(sampleRate: sampleRate, bitDepth: bitDepth, to: device),
-               result.changing {
+            idleTicket = nil
+            restore?.quietSince = nil
+            if delay == .off { restore = nil }
+            guard device == AudioDevice.defaultOutputID(), AudioDevice.uid(device) == uid else {
+                restore = nil
+                publish(settled: true, request: mine)
+                return
+            }
+            let before = AudioDevice.outputFormat(device)
+            let originalSettled = before?.rate == AudioDevice.nominalRate(device)
+            if restore?.owns(device: device, uid: uid, current: before) != true || !originalSettled {
+                restore = nil
+            }
+            restore?.delay = delay
+            guard isLatest(mine) else { return }
+            let result = AudioDevice.apply(sampleRate: request.rate, bitDepth: request.depth,
+                                           minimum: request.minimum, to: device, uid: uid,
+                                           fixed: request.fixed)
+            if let result, result.changing {
                 appLog.notice("switching output device to \(Int(result.target.rate), privacy: .public) Hz")
-                let deadline = DispatchTime.now() + Self.settleTimeout
-                while isLatest(mine), DispatchTime.now() < deadline, device == AudioDevice.defaultOutputID() {
-                    if result.target.confirmed(nominal: AudioDevice.nominalRate(device),
-                                               physical: AudioDevice.outputFormat(device)) { break }
-                    Thread.sleep(forTimeInterval: 0.05)
+                if waitFor(result.target, device: device, request: mine),
+                   originalSettled, let before, AudioDevice.uid(device) == uid {
+                    restore = .recording(restore, device: device, uid: uid, before: before,
+                                         after: result.target, delay: delay)
+                } else {
+                    restore = nil
                 }
             }
-            if isLatest(mine) { publish(settled: true, request: mine) }
+            if isLatest(mine) { publish(settled: true, request: mine, target: result?.target) }
         }
     }
 
@@ -88,9 +164,17 @@ final class DeviceController: @unchecked Sendable {
         latestRequest.withLock { $0 == request }
     }
 
-    private func publish(settled: Bool, request: Int? = nil) {
-        let snapshot = AudioDevice.snapshot()
+    private func publish(settled: Bool, request: Int? = nil, target: AudioDevice.Format? = nil) {
+        var current = AudioDevice.snapshot()
+        current?.expected = target
+        let snapshot = current
         watch(snapshot?.id)
+        if let session = restore, session.device != snapshot?.id || session.uid != snapshot?.uid ||
+            session.written.rate != snapshot?.rate || session.written.rate != snapshot?.physicalRate ||
+            session.written.bits != snapshot?.bits || session.written.channels != snapshot?.channels {
+            // A user or another application has taken over the device.
+            restore = nil
+        }
         DispatchQueue.main.async {
             if let request, !self.isLatest(request) { return }
             self.onSnapshot?(snapshot, settled)

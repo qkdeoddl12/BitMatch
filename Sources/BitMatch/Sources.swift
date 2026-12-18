@@ -23,7 +23,7 @@ enum SourceRule: Equatable {
         case "auto": self = .auto
         case "ignore": self = .ignore
         default:
-            guard let rate = Double(storage), rate > 0 else { return nil }
+            guard let rate = Double(storage), (8000...768000).contains(rate) else { return nil }
             self = .fixed(rate)
         }
     }

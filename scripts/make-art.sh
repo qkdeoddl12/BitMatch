@@ -21,6 +21,8 @@ sips -z 256 256 "$WORK/icon.png" --out docs/icon.png >/dev/null
 
 # The README is in English, so render the screenshot in English too.
 "$BIN" -AppleLanguages "(en)" --render popover docs/screenshot.png
+"$BIN" -AppleLanguages "(en)" --render profile docs/profile.png
+"$BIN" -AppleLanguages "(ko)" --render profile docs/profile-ko.png
 # Upload this one by hand under the repository's Settings > Social preview.
 "$BIN" -AppleLanguages "(en)" --render social docs/social-preview.png
-echo "Wrote Resources/AppIcon.icns, docs/icon.png, docs/screenshot.png, docs/social-preview.png"
+echo "Wrote Resources/AppIcon.icns, docs/icon.png, docs/screenshot.png, docs/profile*.png, docs/social-preview.png"

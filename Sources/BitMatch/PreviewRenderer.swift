@@ -15,6 +15,11 @@ enum PreviewRenderer {
             let renderer = ImageRenderer(content: showcase)
             renderer.scale = 2
             image = renderer.cgImage
+        case "profile":
+            let renderer = ImageRenderer(content: panel(.dark, scene: .appleMusic, profile: true)
+                .padding(36).background(backdrop))
+            renderer.scale = 2
+            image = renderer.cgImage
         case "players":
             // The popover while another player is being followed on "auto".
             let renderer = ImageRenderer(content: panel(.dark, scene: .otherPlayer).padding(36).background(backdrop))
@@ -93,9 +98,11 @@ enum PreviewRenderer {
         .background(backdrop)
     }
 
-    private static func panel(_ scheme: ColorScheme, scene: AppState.SampleScene) -> some View {
+    private static func panel(_ scheme: ColorScheme, scene: AppState.SampleScene, profile: Bool = false) -> some View {
         let shape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        return PopoverView(state: .sample(scene))
+        let model = AppState.sample(scene)
+        model.showProfile = profile
+        return PopoverView(state: model)
             .background(scheme == .dark ? Color(white: 0.13) : Color(white: 0.97))
             .clipShape(shape)
             .compositingGroup()

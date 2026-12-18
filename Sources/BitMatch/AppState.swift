@@ -24,7 +24,11 @@ final class AppState: ObservableObject {
 
     // What is playing
     @Published private(set) var sources: [Source] = Source.builtIn
-    @Published private(set) var rules: [String: SourceRule] = [:]
+    private var legacyRules: [String: SourceRule] = [:]
+    private var profiles: ProfileLibrary
+    @Published private(set) var profile = DeviceProfile(depth: .track)
+    @Published private(set) var deviceUID: String?
+    @Published private(set) var restoreProblem: String?
     @Published private(set) var activeSourceID: String?
     // Keep the last selection for display, never as authority to change a silent device.
     @Published private(set) var isFollowingPlayback = false
@@ -35,6 +39,7 @@ final class AppState: ObservableObject {
     @Published private(set) var activeStream: StreamFormat?
     /// The source whose rule picker is open in the popover.
     @Published var expandedSourceID: String?
+    @Published var showProfile = false
 
     // Output device
     @Published private(set) var deviceName: String?
@@ -42,6 +47,8 @@ final class AppState: ObservableObject {
     @Published private(set) var deviceBits: Int?
     @Published private(set) var physicalRate: Double?
     private var deviceID: AudioDeviceID?
+    private var expectedOutput: AudioDevice.Format?
+    private var deviceChannels: UInt32?
     @Published private(set) var deviceRates: [Double] = []
     @Published private(set) var isSwitching = false
 
@@ -54,12 +61,9 @@ final class AppState: ObservableObject {
             applyActive()
         }
     }
-    @Published var matchBitDepth: Bool {
-        didSet {
-            if live { UserDefaults.standard.set(matchBitDepth, forKey: "matchBitDepth") }
-            applyActive()
-        }
-    }
+    var matchBitDepth: Bool { profile.depth != .keep }
+    var canSwitch: Bool { autoSwitch && profile.mode != .monitor }
+
     @Published var menuBarStyle: MenuBarStyle {
         didSet {
             if live { UserDefaults.standard.set(menuBarStyle.rawValue, forKey: "menuBarStyle") }
@@ -67,14 +71,10 @@ final class AppState: ObservableObject {
     }
 
     /// The format most recently asked of the output device, or nil if the device is being left alone.
-    private(set) var lastRequest: (rate: Double, depth: Int)?
+    private(set) var lastRequest: OutputRequest?
 
     /// False for previews and self-tests, which must not touch hardware or saved settings.
     private let live: Bool
-
-    /// Apps other than Apple Music don't report a bit depth. 24-bit holds Spotify's lossless tier
-    /// exactly and leaves room to spare for anything lossy.
-    static let presetBitDepth = 24
 
     private let devices = DeviceController()
     private var watcher: LogWatcher?
@@ -114,20 +114,19 @@ final class AppState: ObservableObject {
     init(live: Bool = true) {
         self.live = live
         let defaults = UserDefaults.standard
-        defaults.register(defaults: ["autoSwitch": true, "matchBitDepth": true])
-        autoSwitch = defaults.bool(forKey: "autoSwitch")
-        matchBitDepth = defaults.bool(forKey: "matchBitDepth")
+        profiles = ProfileLibrary(defaults: live ? defaults : nil)
+        autoSwitch = live ? (defaults.object(forKey: "autoSwitch") as? Bool ?? true) : true
         menuBarStyle = MenuBarStyle(rawValue: defaults.string(forKey: "menuBarStyle") ?? "") ?? .iconAndRate
         guard live else { return }
 
         let savedRules = defaults.dictionary(forKey: "sourceRules") as? [String: String] ?? [:]
         let savedNames = defaults.dictionary(forKey: "sourceNames") as? [String: String] ?? [:]
-        rules = savedRules.compactMapValues(SourceRule.init(storage:))
+        legacyRules = savedRules.compactMapValues(SourceRule.init(storage:))
         // Known players that are installed are listed from the start, and so are the apps the
         // user gave a rule to, even when they are not running.
         var extra = Source.installedKnownApps()
         let listed = Set((Source.builtIn + extra).map(\.id))
-        extra += rules
+        extra += legacyRules
             .filter { !listed.contains($0.key) && $0.value != .ignore }
             .map { id, _ in
                 var source = Source.known(forAppBundle: id)
@@ -136,7 +135,7 @@ final class AppState: ObservableObject {
                 return source
             }
         sources += extra.sorted { $0.name.localizedStandardCompare($1.name) == .orderedAscending }
-        appLog.notice("listed players: \(self.sources.map(\.id).joined(separator: ", "), privacy: .public)")
+        appLog.notice("loaded \(self.sources.count) playback rules")
         start()
     }
 
@@ -149,8 +148,18 @@ final class AppState: ObservableObject {
         devices.onDefaultDeviceChange = { [weak self] in
             Task { @MainActor in self?.outputChanged() }
         }
-        devices.onActivity = { [weak self] processes in
-            Task { @MainActor in self?.handleActivity(processes) }
+        devices.onActivity = { [weak self] device, processes in
+            Task { @MainActor in
+                guard let self, let device, self.deviceID == device else { return }
+                self.handleActivity(processes)
+            }
+        }
+        devices.onRestore = { [weak self] uid, restored in
+            Task { @MainActor in
+                guard let self, self.deviceUID == uid else { return }
+                self.restoreProblem = restored ? nil : L("Couldn’t restore the original output format.",
+                                                        "원래 출력 포맷으로 복구하지 못했습니다.")
+            }
         }
         devices.start()
 
@@ -210,10 +219,12 @@ final class AppState: ObservableObject {
             musicGeneration += 1
             // The player's notification and the log arrive independently, in either order.
             let justReported = unpairedMusicFormat && Date().timeIntervalSince(lastLiveFormat) < 1
-            if info.isPlaying && !justReported && nowPlaying[id]?.sameItem(as: info) != true {
+            if !justReported && nowPlaying[id]?.sameItem(as: info) != true &&
+                (info.isPlaying || (nowPlaying[id] != nil && info.title != nil)) {
                 trackFormat = nil
-                waitingForMusicFormat = true
+                waitingForMusicFormat = info.isPlaying
             }
+            if !info.isPlaying { waitingForMusicFormat = false }
             unpairedMusicFormat = false
         }
         nowPlaying[id] = info
@@ -231,8 +242,11 @@ final class AppState: ObservableObject {
         if !live, trackFormat != nil || waitingForMusicFormat || lastLiveFormat != .distantPast { return }
         if live {
             // A fresh format line means Music started rendering this instant.
-            lastLiveFormat = Date()
-            unpairedMusicFormat = !waitingForMusicFormat
+            let now = Date()
+            let duplicate = trackFormat == format && now.timeIntervalSince(lastLiveFormat) < 0.2
+                && playing[Source.music.id] != false
+            if !duplicate { unpairedMusicFormat = !waitingForMusicFormat }
+            lastLiveFormat = now
             waitingForMusicFormat = false
             // A late log line must not undo an explicit pause.
             if playing[Source.music.id] != false {
@@ -290,7 +304,7 @@ final class AppState: ObservableObject {
     /// Applies again if the active source now calls for something other than what was last asked.
     private func refreshRequest() {
         let wanted = wantedFormat()
-        if wanted?.rate != lastRequest?.rate || wanted?.depth != lastRequest?.depth {
+        if wanted != lastRequest {
             applyActive()
         } else {
             noteActiveStream()
@@ -368,7 +382,7 @@ final class AppState: ObservableObject {
         // Forget apps that went quiet and were never given a rule.
         found.removeAll { source in
             source.kind == .other && !playingNow.contains(source.id)
-                && rule(for: source) == .ignore && expandedSourceID != source.id
+                && source.defaultRule == .ignore && rule(for: source) == .ignore && expandedSourceID != source.id
         }
         if found != sources { sources = found }
         for source in sources {
@@ -394,23 +408,50 @@ final class AppState: ObservableObject {
     }
 
     private func outputChanged() {
-        devices.cancelPending()
-        deviceID = nil
-        isSwitching = false
+        show(nil, settled: false)
         devices.refresh()
         devices.pollActivityNow()
     }
 
     func show(_ snapshot: AudioDevice.Snapshot?, settled: Bool) {
-        let changed = deviceID != snapshot?.id
+        let changed = deviceID != snapshot?.id || deviceUID != snapshot?.uid
         deviceID = snapshot?.id
         deviceName = snapshot?.name
         deviceRate = snapshot?.rate
         deviceBits = snapshot?.bits
         deviceRates = snapshot?.rates ?? []
         physicalRate = snapshot?.physicalRate
+        deviceChannels = snapshot?.channels
+        if changed || settled { expectedOutput = changed ? nil : snapshot?.expected }
         if settled || changed { isSwitching = false }
-        if changed && isFollowingPlayback { applyActive() }
+        guard changed else { return }
+
+        // Never carry over a stale playback decision to an output with different rules.
+        if live { devices.cancelPending() }
+        deviceUID = snapshot?.uid
+        profile = profiles.profile(uid: deviceUID, transport: snapshot?.transport)
+        if live, snapshot != nil {
+            appLog.notice("output profile: \(self.profile.mode.rawValue, privacy: .public), \(self.profile.depth.rawValue, privacy: .public)")
+        }
+        restoreProblem = nil
+        expandedSourceID = nil
+        activeSourceID = nil
+        isFollowingPlayback = false
+        activeStream = nil
+        lastRequest = nil
+        streak.removeAll()
+        sourcePIDs.removeAll()
+        audibleSince.removeAll()
+        graceUntil.removeAll()
+        if live {
+            let names = UserDefaults.standard.dictionary(forKey: "sourceNames") as? [String: String] ?? [:]
+            for (id, rule) in profile.rules.sorted(by: { $0.key < $1.key })
+                where rule != "ignore" && !sources.contains(where: { $0.id == id }) {
+                sources.append(Source.known(forAppBundle: id) ??
+                    Source(id: id, kind: .other, name: names[id] ?? id, defaultRule: .ignore))
+            }
+            devices.pollActivityNow()
+        }
     }
 
     // MARK: Choosing the source
@@ -466,7 +507,7 @@ final class AppState: ObservableObject {
     }
 
     func rule(for source: Source) -> SourceRule {
-        rules[source.id] ?? source.defaultRule
+        profile.rule(for: source, legacy: legacyRules)
     }
 
     /// The sample rate the active source calls for.
@@ -503,8 +544,7 @@ final class AppState: ObservableObject {
             return track.isLossless ? "\(track.bitDepth)-bit · \(track.codecName)" : track.codecName
         }
         if let stream = activeStream { return stream.codecName }
-        let preset = L("Preset", "지정 값")
-        return matchBitDepth ? "\(Self.presetBitDepth)-bit · \(preset)" : preset
+        return L("Preset", "지정 값")
     }
 
     var sourceCaption: String {
@@ -521,31 +561,32 @@ final class AppState: ObservableObject {
     }
 
     var status: MatchStatus {
-        guard isFollowingPlayback, let wanted = sourceRate, let rate = deviceRate else { return .idle }
+        guard canSwitch, isFollowingPlayback, let rate = deviceRate else { return .idle }
         if isSwitching { return .switching }
-        guard let physicalRate, let bits = deviceBits else { return .idle }
-        if rate != wanted || physicalRate != wanted { return .mismatch }
-        let minimum = max(followedTrack?.bitDepth ?? 0, lastRequest?.depth ?? 0)
-        if bits < minimum { return .mismatch }
+        guard let target = lastRequest ?? wantedFormat(), let physicalRate, let bits = deviceBits else { return .idle }
+        if rate != target.rate || physicalRate != target.rate || bits < target.minimum { return .mismatch }
+        if let expectedOutput {
+            if bits != expectedOutput.bits || deviceChannels != expectedOutput.channels { return .mismatch }
+        } else if bits < target.depth { return .mismatch }
         return .matched
     }
 
     var statusLabel: String {
         switch status {
-        case .idle: return L("Idle", "대기 중")
+        case .idle:
+            if !canSwitch { return L("Monitor", "표시만") }
+            return L("Idle", "대기 중")
         case .switching: return L("Switching", "전환 중")
-        case .matched: return L("Matched", "일치")
+        case .matched:
+            if profile.mode == .fixed { return L("Fixed", "고정") }
+            return L("Matched", "일치")
         case .mismatch: return L("Mismatch", "불일치")
         }
     }
 
     /// Explains a mismatch that will not resolve by itself.
     var mismatchNote: String? {
-        guard status == .mismatch, let wanted = sourceRate, let rate = deviceRate else { return nil }
-        if !autoSwitch {
-            return L("Auto-switch is off, so macOS is converting the audio.",
-                     "자동 전환이 꺼져 있어 macOS가 오디오를 변환하고 있습니다.")
-        }
+        guard status == .mismatch, let wanted = lastRequest?.rate, let rate = deviceRate else { return nil }
         let device = deviceName ?? L("This device", "이 장치")
         if let physicalRate, rate == wanted, physicalRate != rate {
             return L("The device still reports \(formatRate(physicalRate)) on its physical output.",
@@ -559,47 +600,78 @@ final class AppState: ObservableObject {
             return L("\(device) doesn't support \(formatRate(wanted)). Using the closest rate instead.",
                      "\(device)은(는) \(formatRate(wanted))를 지원하지 않아 가장 가까운 값을 사용합니다.")
         }
+        if let expectedOutput {
+            if expectedOutput.channels != deviceChannels {
+                return L("The output channel count changed.", "출력 채널 수가 달라졌습니다.")
+            }
+            if expectedOutput.bits != deviceBits {
+                return L("The device hasn’t confirmed \(expectedOutput.bits)-bit output.",
+                         "장치의 \(expectedOutput.bits)비트 출력을 확인하지 못했습니다.")
+            }
+        }
         if !matchBitDepth {
-            return L("The device is set below this track's bit depth. Turn on “Match bit depth too” to fix it.",
-                     "장치의 비트뎁스가 곡보다 낮습니다. “비트뎁스도 맞추기”를 켜면 해결됩니다.")
+            return L("The current bit depth is below the source. Choose Smart or Track in the output profile.",
+                     "장치 비트뎁스가 음원보다 낮습니다. 장치 프로필에서 스마트 또는 원본을 선택하세요.")
         }
         let bits = max(followedTrack?.bitDepth ?? 0, lastRequest?.depth ?? 0)
         return L("\(device) can't output \(bits)-bit at this rate.",
                  "\(device)은(는) 이 샘플레이트에서 \(bits)-bit 출력을 지원하지 않습니다.")
     }
 
+    var profileSummary: String {
+        guard autoSwitch else { return L("Off", "꺼짐") }
+        switch profile.mode {
+        case .monitor: return L("Monitor only", "표시만")
+        case .fixed: return profile.fixedRate.map(formatRate) ?? L("Select a rate", "값 선택")
+        case .follow:
+            switch profile.depth {
+            case .smart: return L("Smart · 24-bit", "스마트 · 24비트")
+            case .track: return L("Track depth", "원본 비트뎁스")
+            case .keep: return L("Keep depth", "비트뎁스 유지")
+            }
+        }
+    }
+
     var menuBarRate: String {
-        deviceRate.map(formatRate) ?? "—"
+        (physicalRate ?? deviceRate).map(formatRate) ?? "—"
     }
 
     // MARK: Actions
 
     /// The format the active source calls for, or nil if the device should be left alone.
-    private func wantedFormat() -> (rate: Double, depth: Int)? {
-        guard autoSwitch, isFollowingPlayback, let source = activeSource else { return nil }
+    private func wantedFormat() -> OutputRequest? {
+        guard canSwitch, isFollowingPlayback, let source = activeSource else { return nil }
+        var rate: Double?
+        var depth: Int?
         switch rule(for: source) {
+        case .auto where source.kind == .music:
+            rate = trackFormat?.sampleRate
+            depth = trackFormat?.bitDepth
         case .auto:
-            if source.kind == .music {
-                guard let track = trackFormat else { return nil }
-                return (track.sampleRate, matchBitDepth ? track.bitDepth : 0)
-            }
-            // Other apps report a sample rate at most, never a bit depth.
-            guard let rate = stream(for: source)?.sampleRate ?? source.presetRate else { return nil }
-            return (rate, matchBitDepth ? Self.presetBitDepth : 0)
-        case .fixed(let preset):
-            return (preset, matchBitDepth ? Self.presetBitDepth : 0)
-        case .ignore:
-            return nil
+            rate = stream(for: source)?.sampleRate ?? source.presetRate
+        case .fixed(let value): rate = value
+        case .ignore: return nil
         }
+        let fixed = profile.mode == .fixed
+        if fixed {
+            guard let selected = profile.fixedRate, deviceRates.contains(selected) else { return nil }
+            rate = selected
+        }
+        guard let rate else { return nil }
+        return OutputRequest(rate: rate, depth: profile.depth.preferred(source: depth),
+                             minimum: depth ?? 0, fixed: fixed)
     }
 
     /// Puts the output device into the format the active source calls for.
     func applyActive() {
         noteActiveStream()
+        expectedOutput = nil
         lastRequest = wantedFormat()
         guard live else { return }
-        guard let request = lastRequest, let deviceID else {
-            devices.cancelPending()
+        guard let request = lastRequest, let deviceID, let deviceUID else {
+            let allowRestore = canSwitch && profile.restore != .off && deviceUID != nil
+            devices.cancelPending(idle: allowRestore && !isFollowingPlayback,
+                                  restoreAfter: allowRestore ? profile.restore : .off)
             isSwitching = false
             devices.refresh()
             return
@@ -609,19 +681,31 @@ final class AppState: ObservableObject {
             \(self.activeStream == nil ? "" : " (reported by the app)", privacy: .public)
             """)
         isSwitching = true
-        devices.match(sampleRate: request.rate, bitDepth: request.depth, on: deviceID)
+        restoreProblem = nil
+        devices.match(request, on: deviceID, uid: deviceUID, restoreAfter: profile.restore)
+    }
+
+    func updateProfile(_ change: (inout DeviceProfile) -> Void) {
+        guard !live || deviceUID != nil else { return }
+        var next = profile
+        change(&next)
+        guard next != profile else { return }
+        profile = next
+        profiles.save(next, uid: deviceUID)
+        restoreProblem = nil
+        if !reevaluate() { applyActive() }
     }
 
     func setRule(_ rule: SourceRule, for source: Source) {
-        rules[source.id] = rule
+        guard !live || deviceUID != nil else { return }
         if live {
-            let defaults = UserDefaults.standard
-            defaults.set(rules.mapValues(\.storage), forKey: "sourceRules")
-            var names = defaults.dictionary(forKey: "sourceNames") as? [String: String] ?? [:]
+            var names = UserDefaults.standard.dictionary(forKey: "sourceNames") as? [String: String] ?? [:]
             names[source.id] = source.name
-            defaults.set(names, forKey: "sourceNames")
+            UserDefaults.standard.set(names, forKey: "sourceNames")
         }
-        if !reevaluate(), source.id == activeSourceID { applyActive() }
+        profile.rules[source.id] = rule.storage
+        profiles.save(profile, uid: deviceUID)
+        if !reevaluate() { refreshRequest() }
     }
 
     func setLaunchAtLogin(_ enabled: Bool) {
@@ -642,6 +726,8 @@ extension AppState {
     static func sample(_ scene: SampleScene) -> AppState {
         let state = AppState(live: false)
         state.isFollowingPlayback = true
+        state.deviceUID = "preview"
+        state.profile = DeviceProfile()
         state.deviceName = "USB DAC"
         state.deviceRates = [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000]
         switch scene {

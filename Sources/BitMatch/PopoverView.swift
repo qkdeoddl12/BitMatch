@@ -17,6 +17,17 @@ struct PopoverView: View {
     }
 
     var body: some View {
+        // Keep the profile and every control reachable on shorter displays.
+        let limit = max(360, (NSScreen.main?.visibleFrame.height ?? 900) - 32)
+        return ViewThatFits(in: .vertical) {
+            content.fixedSize(horizontal: false, vertical: true)
+            ScrollView { content }.frame(width: 340, height: limit)
+        }
+        .frame(maxHeight: limit)
+        .fixedSize(horizontal: true, vertical: true)
+    }
+
+    private var content: some View {
         VStack(alignment: .leading, spacing: 14) {
             header
             signalPath
@@ -29,7 +40,19 @@ struct PopoverView: View {
             if let playing = state.activeNowPlaying {
                 nowPlaying(playing)
             }
-            sourceList
+            if let problem = state.restoreProblem {
+                notice(problem, symbol: "arrow.uturn.backward.circle")
+            }
+            SegmentedPicker(options: [(false, L("Playback apps", "재생 앱")),
+                                      (true, L("Output profile", "장치 프로필"))],
+                            selection: $state.showProfile)
+            if state.showProfile {
+                ProfileView(state: state)
+            } else if state.sources.count > 6 {
+                ScrollView { sourceList }.frame(height: 182)
+            } else {
+                sourceList
+            }
             Divider()
             settings
             Divider()
@@ -86,7 +109,7 @@ struct PopoverView: View {
     private var connector: some View {
         let symbol: String
         switch state.status {
-        case .matched: symbol = "equal"
+        case .matched: symbol = state.profile.mode == .fixed ? "lock.fill" : "equal"
         case .mismatch: symbol = "arrow.triangle.2.circlepath"
         case .idle, .switching: symbol = "arrow.right"
         }
@@ -180,8 +203,16 @@ struct PopoverView: View {
 
     private var sourceList: some View {
         VStack(alignment: .leading, spacing: 3) {
-            sectionLabel(L("Follow these apps", "따라갈 앱"))
-                .padding(.bottom, 3)
+            HStack(spacing: 5) {
+                Image(systemName: "speaker.wave.2")
+                Text(state.deviceName ?? L("No output device", "출력 장치 없음"))
+                    .lineLimit(1)
+                Spacer(minLength: 4)
+                Text(state.profileSummary).lineLimit(1).fixedSize()
+            }
+            .font(.system(size: 11, weight: .medium))
+            .foregroundStyle(.secondary)
+            .padding(.bottom, 3)
             ForEach(state.sources) { source in
                 sourceRow(source)
                 if state.expandedSourceID == source.id {
@@ -289,10 +320,7 @@ struct PopoverView: View {
 
     private var settings: some View {
         VStack(spacing: 11) {
-            Toggle(L("Switch automatically", "자동 전환"), isOn: $state.autoSwitch)
-            Toggle(L("Match bit depth too", "비트뎁스도 맞추기"), isOn: $state.matchBitDepth)
-                .disabled(!state.autoSwitch)
-                .opacity(state.autoSwitch ? 1 : 0.45)
+            Toggle(L("Enable switching globally", "전체 자동 전환"), isOn: $state.autoSwitch)
             Toggle(L("Open at login", "로그인 시 실행"), isOn: Binding(
                 get: { state.launchAtLogin },
                 set: { state.setLaunchAtLogin($0) }
@@ -375,19 +403,24 @@ struct SegmentedPicker<Value: Hashable>: View {
         HStack(spacing: 2) {
             ForEach(options, id: \.value) { option in
                 let selected = option.value == selection
-                Text(option.title)
-                    .font(.system(size: 11, weight: selected ? .semibold : .regular))
-                    .foregroundStyle(selected ? Color.primary : Color.secondary)
-                    .lineLimit(1)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 4)
-                    .background(
-                        RoundedRectangle(cornerRadius: 6, style: .continuous)
-                            .fill(selected ? Color.primary.opacity(0.14) : .clear)
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture { selection = option.value }
-                    .accessibilityAddTraits(selected ? [.isButton, .isSelected] : .isButton)
+                Button {
+                    selection = option.value
+                } label: {
+                    Text(option.title)
+                        .font(.system(size: 11.5, weight: selected ? .semibold : .regular))
+                        .foregroundStyle(selected ? Color.primary : Color.secondary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity)
+                        .padding(.vertical, 5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .fill(selected ? Color.primary.opacity(0.14) : .clear)
+                        )
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
             }
         }
         .padding(2)

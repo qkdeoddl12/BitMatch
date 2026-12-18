@@ -29,44 +29,59 @@
 
 ## Why
 
-Apple Music streams lossless audio at anything from 44.1 kHz to 192 kHz. Spotify is 44.1 kHz.
-YouTube is mostly 48 kHz. macOS never changes your output device to match any of them: whatever
-rate the device happens to be set to in Audio MIDI Setup is what everything gets converted to.
-A 44.1 kHz album through a DAC sitting at 192 kHz is being resampled, and a 96 kHz Hi-Res track
-at 44.1 kHz is losing what you're paying for.
-
-BitMatch is an automatic sample rate switcher for the Mac. It works out which app is playing and
-puts the output device in the right format for it. You never open Audio MIDI Setup again.
+A 44.1 kHz album and a 96 kHz Hi-Res track need different output rates. BitMatch is an automatic
+sample rate switcher for the Mac. It follows playback on the default output, so you can leave
+Audio MIDI Setup closed.
 
 If it saves you the trip, a star helps other people find it.
 
+## Output profiles in 0.3.0
+
+<p align="center">
+  <img src="docs/profile.png" width="380" alt="Output profile with Smart bit depth and 30-second restore">
+</p>
+
+Select your output in macOS, open BitMatch in the menu bar, then choose **Output profile**.
+BitMatch stores the mode, depth, restore delay and app rules locally for that device.
+It recognizes a reconnected device by its Core Audio UID. Two devices with the same name can have different rules.
+
+- **Follow apps** uses the table below. This is the starting mode for a USB DAC.
+- **Fixed rate** applies a supported rate while a followed app is playing. If the selected rate becomes unavailable, choose another rate.
+- **Monitor only** displays playback without writing to the output. Built-in speakers, HDMI, DisplayPort,
+  AirPlay, Bluetooth, aggregate and virtual devices start here. **Enable switching globally** must also be on for any profile to switch.
+
+**Smart** prefers a 24-bit output for both 16- and 24-bit tracks, reducing changes between tracks at the same rate.
+It preserves a higher reported depth when supported. A 16-bit-only device can still play 16-bit audio.
+**Track** requests the reported depth. **Keep** preserves the device's current depth when switching rates.
+An explicit bit-depth preference saved in 0.2 is inherited as Track or Keep. Existing app rules serve as defaults until edited on an output.
+
+**Restore after silence** returns to the rate and depth from before BitMatch's first confirmed change.
+Choose 10, 30 (default) or 60 seconds, or Off. Activity on the output restarts the countdown.
+BitMatch skips the restore if the device changes, another app or the user changes its format,
+or switching is disabled. Keep BitMatch open and the output connected during the wait.
+An app holding the audio device open may delay restoration even during audible silence.
+
 ## What gets matched
 
-| App | Output device is set to | How BitMatch knows |
-| --- | --- | --- |
-| **Apple Music** | The exact sample rate and bit depth of each track | Music reports every track's format |
-| **Spotify** | 44.1 kHz / 24-bit | Spotify's music catalogue is 44.1 kHz, lossless tier included |
-| **Web browsers** (YouTube and so on) | 48 kHz / 24-bit, or each stream's own rate if you set it to Auto | Most web video carries 48 kHz audio. Safari reports the real rate; Chrome and Firefox don't |
-| **Bugs, Melon, genie, FLO, VIBE, Deezer** | The rate the app reports, otherwise 44.1 kHz / 24-bit | Their catalogues are 44.1 kHz |
-| **TIDAL, Qobuz, Amazon Music** | The rate the app reports, otherwise left alone | Hi-res catalogues have no single right rate |
-| **TV, QuickTime Player** | The rate of whatever is playing | macOS's media engine reports it |
-| **Any other app** | Left alone, until you pick Auto or a rate for it | You choose |
+| Playback app | Default rule in Follow apps |
+| --- | --- |
+| **Apple Music** | Track sample rate and the selected depth policy |
+| **Spotify** | 44.1 kHz preset |
+| **Web browsers** | 48 kHz preset. Choose Auto to use a stream rate when available, for example in Safari |
+| **Bugs, Melon, genie, FLO, VIBE, Deezer** | Reported rate with a 44.1 kHz fallback |
+| **TIDAL, Qobuz, Amazon Music, QuickTime Player** | Wait for a reported rate |
+| **TV** | Reported rate with a 48 kHz fallback |
+| **Any other app** | Off until you select Auto or a rate |
 
-Every rule is yours to change, per app, from the popover. Installed players from this table are
-listed there from the start; any other app shows up the moment it plays.
-
-**Auto** means "use the rate the app itself reports". Apple Music reports every track in full.
-Any app that plays through macOS's own media engine, such as Safari, the TV app and most native
-players, announces the sample rate of each stream, and BitMatch reads that. Apps with an engine of
-their own (Spotify, Chrome, Electron apps) announce nothing, so they fall back to their preset.
+Open **Playback apps** to change a rule for this output. **Auto** uses the sample rate reported
+by the media engine if available. A preset describes the requested output, not a measurement of the original file.
 
 ## Features
 
 - **Follows the app that's playing.** Start Spotify and the DAC goes to 44.1 kHz. Go back to
   a Hi-Res album in Apple Music and it goes to 96 kHz.
-- **Uses the real rate wherever an app reports one.** Not just Apple Music: any player built on
-  macOS's media engine tells BitMatch the sample rate of what it is about to play.
-- **Sample rate and bit depth.** Both are set, and BitMatch never picks a bit depth lower than the track's.
+- **Safer transitions.** BitMatch waits for a new track's format, ignores queues from inactive
+  browser processes and checks physical output as well as the nominal rate.
 - **Honest status.** Source and output formats sit side by side, with a clear Matched or Mismatch badge
   and a plain explanation when something is off.
 - **Knows your device.** Presets only offer rates your DAC supports. If a track's rate isn't
@@ -77,7 +92,7 @@ their own (Spotify, Chrome, Electron apps) announce nothing, so they fall back t
   and restarts its own log reader if it stops.
 - **Stays out of the way.** Lives in the menu bar as an icon, the current rate, or both. No Dock
   icon, no windows, no account, no network access.
-- **Native.** SwiftUI and Core Audio, under 2 MB, light and dark mode, English and Korean.
+- **Native.** SwiftUI and Core Audio, light and dark mode, English and Korean.
 
 ## Install
 
@@ -142,8 +157,8 @@ sample rate it is opening:
 Creating AudioQueue with format:'aac ', framesPerPacket:1024, sampleRate:44100
 ```
 
-That line carries no bit depth, so for those apps BitMatch sets the reported rate at 24-bit.
-Apps that decode audio themselves log neither line, which is why they use a preset.
+The queue line carries no bit depth. Smart prefers 24-bit output for these streams.
+Apps using other audio engines may supply no rate. In that case the app's fallback rule applies.
 
 Either way, BitMatch then asks Core Audio to put the default output device into the matching
 physical format. Nothing leaves your Mac, and BitMatch never touches the audio itself.
@@ -159,8 +174,8 @@ Matching the format is necessary but not sufficient. In Apple Music, also check:
 ## FAQ
 
 **Does BitMatch change how my music sounds?**
-It never touches the audio. It only changes the format of the output device, so that macOS has
-nothing to convert. What you hear is what the app sent.
+BitMatch changes output settings without processing audio samples. The Matched badge checks
+the selected output format. It cannot certify bit-perfect playback through mixers, effects or volume controls.
 
 **Does it send anything anywhere?**
 No. There is no networking code in the app, no analytics, and no account. The source is all here.
@@ -187,7 +202,7 @@ report nothing stay on whatever you picked.
 
 ## Limitations
 
-- Only Apple Music is matched in full, sample rate and bit depth, track by track. Other apps
+- Only Apple Music provides both the track sample rate and bit depth. Other apps
   report a sample rate at best, and many only get a preset. A browser also resamples internally
   whatever the device is set to. For those, the right rate avoids a second conversion; it does
   not make playback bit-perfect.
@@ -206,7 +221,7 @@ report nothing stay on whatever you picked.
   earlier macOS versions may word it differently. If BitMatch shows "Waiting for playback" while
   Apple Music is playing, please [open an issue](https://github.com/qkdeoddl12/BitMatch/issues)
   with your macOS version.
-- Bluetooth and AirPlay outputs run at a fixed rate, so there is nothing to switch.
+- Wireless outputs may restrict format changes. Monitor only is the default.
 
 ## Credits
 
