@@ -44,6 +44,8 @@ cat > "$APP/Contents/Info.plist" <<PLIST
     <key>SUAutomaticallyUpdate</key><false/>
     <key>SUEnableSystemProfiling</key><false/>
     <key>SUVerifyUpdateBeforeExtraction</key><true/>
+    <key>SUAllowsPackageUpdates</key><false/>
+    <key>SUAllowsKeyRotationBeforeExtraction</key><false/>
     <key>SURequireSignedFeed</key><true/>
     <key>SURequireFeedBundleIdentifier</key><true/>
     <key>LSUIElement</key><true/>
@@ -53,5 +55,21 @@ cat > "$APP/Contents/Info.plist" <<PLIST
 </plist>
 PLIST
 
-codesign --force --sign - "$APP"
+if [[ -n "${CODE_SIGN_IDENTITY:-}" ]]; then
+    [[ "$CODE_SIGN_IDENTITY" == "Developer ID Application: "* ]] || exit 1
+    framework="$APP/Contents/Frameworks/Sparkle.framework"
+    helpers="$framework/Versions/B"
+    sign_component() {
+        codesign --force --sign "$CODE_SIGN_IDENTITY" --options runtime --timestamp "$@"
+    }
+    sign_component "$helpers/XPCServices/Installer.xpc"
+    sign_component --preserve-metadata=entitlements "$helpers/XPCServices/Downloader.xpc"
+    sign_component "$helpers/Autoupdate"
+    sign_component "$helpers/Updater.app"
+    sign_component "$framework"
+    sign_component "$APP"
+else
+    codesign --force --sign - "$APP"
+fi
+codesign --verify --deep --strict "$APP"
 echo "Built ${APP:a}"

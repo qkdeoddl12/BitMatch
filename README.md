@@ -5,7 +5,7 @@
 <h1 align="center">BitMatch</h1>
 
 <p align="center">
-  Your DAC, always at the sample rate of whatever is playing.<br>
+  Automatic sample rate switching for your Mac and USB DAC.<br>
   A tiny menu bar app for Apple Music, Spotify, and the rest of your Mac.
 </p>
 
@@ -35,13 +35,26 @@ Audio MIDI Setup closed.
 
 If it saves you the trip, a star helps other people find it.
 
-## Output profiles in 0.3.0
+## New in BitMatch 1.0
+
+<p align="center">
+  <img src="docs/diagnostics.png" width="345" alt="Status with reported and physical rates and output history">
+  <img src="docs/manual.png" width="345" alt="Temporary manual sample rate controls">
+</p>
+
+- In **Apps**, expand a player and choose **Follow only this app**. When it pauses, other players wait. Select **Release** to resume normal priority.
+- **Status** separates track reports, app reports and presets. Compare system and hardware rates, see other active apps and review the last 20 output changes. History stays in memory until cleared or quit.
+- **Protect recording and calls** pauses switching and restoration during active input or audio output from recognized apps such as Logic Pro, Zoom and Teams. This uses Core Audio activity flags. Virtual inputs may also pause switching.
+- **Manual** requests an immediate rate, keeping the current depth. Switching must be enabled for the device. Release it to resume automation. Changing the output or profile, disabling switching or activating protection cancels manual mode.
+- **Updates** offers a direct update check, automatic checks and automatic installation. Both automatic options start off. Earlier public releases need one manual upgrade to 1.0.
+
+## Output profiles
 
 <p align="center">
   <img src="docs/profile.png" width="380" alt="Output profile with Smart bit depth and 30-second restore">
 </p>
 
-Select your output in macOS, open BitMatch in the menu bar, then choose **Output profile**.
+Select your output in macOS, open BitMatch in the menu bar, then choose **Profile**.
 BitMatch stores the mode, depth, restore delay and app rules locally for that device.
 It recognizes a reconnected device by its Core Audio UID. Two devices with the same name can have different rules.
 
@@ -73,8 +86,8 @@ An app holding the audio device open may delay restoration even during audible s
 | **TV** | Reported rate with a 48 kHz fallback |
 | **Any other app** | Off until you select Auto or a rate |
 
-Open **Playback apps** to change a rule for this output. **Auto** uses the sample rate reported
-by the media engine if available. A preset describes the requested output, not a measurement of the original file.
+Open **Apps** to change a rule for this output. **Auto** uses the sample rate reported
+by the media engine if available. Presets select an output rate. The original file’s rate can differ.
 
 ## Features
 
@@ -91,26 +104,20 @@ by the media engine if available. A preset describes the requested output, not a
 - **Looks after itself.** It follows you when you change output device, recovers after sleep,
   and restarts its own log reader if it stops.
 - **Stays out of the way.** Lives in the menu bar as an icon, the current rate, or both. No Dock
-  icon, no windows, no account, no network access.
+  icon or account. Playback detection works offline.
 - **Native.** SwiftUI and Core Audio, light and dark mode, English and Korean.
 
 ## Install
 
 1. Download `BitMatch.zip` from the [latest release](https://github.com/qkdeoddl12/BitMatch/releases/latest).
 2. Unzip it and move **BitMatch** to your Applications folder.
-3. Open it. BitMatch isn't notarized by Apple, so the first launch is blocked. Go to
-   **System Settings › Privacy & Security**, scroll down, and click **Open Anyway**.
-   Or clear the quarantine flag yourself:
-
-   ```bash
-   xattr -dr com.apple.quarantine /Applications/BitMatch.app
-   ```
+3. This build is ad hoc signed and has no Apple notarization. Compare the ZIP with the release checksum and verify the source before opening. If macOS blocks it, review **System Settings › Privacy & Security**. Use **Open Anyway** only if you trust the download.
 
 The release build is for Apple silicon Macs.
 
 ### Build from source
 
-You need the Xcode Command Line Tools (`xcode-select --install`). Full Xcode is not required.
+You need the Xcode Command Line Tools (`xcode-select --install`). The first build downloads a checksum-pinned Sparkle framework. Full Xcode is optional.
 
 ```bash
 git clone https://github.com/qkdeoddl12/BitMatch.git
@@ -161,7 +168,7 @@ The queue line carries no bit depth. Smart prefers 24-bit output for these strea
 Apps using other audio engines may supply no rate. In that case the app's fallback rule applies.
 
 Either way, BitMatch then asks Core Audio to put the default output device into the matching
-physical format. Nothing leaves your Mac, and BitMatch never touches the audio itself.
+physical format. Playback detection stays on your Mac. BitMatch never captures or processes audio samples.
 
 ## For true bit-perfect playback
 
@@ -178,11 +185,10 @@ BitMatch changes output settings without processing audio samples. The Matched b
 the selected output format. It cannot certify bit-perfect playback through mixers, effects or volume controls.
 
 **Does it send anything anywhere?**
-No. There is no networking code in the app, no analytics, and no account. The source is all here.
+There is no analytics service or account. [Sparkle](https://sparkle-project.org/) contacts GitHub for manual checks and for automatic updates if enabled. GitHub can see request information such as your IP address and app version. Playback, logs and profiles stay local. The update feed and ZIP require valid Ed25519 signatures. Apple notarization is separate.
 
 **Why does macOS warn me when I open it?**
-Apple charges for the developer account that notarization needs, and this is a free project.
-If you'd rather not trust a download, build it from source: it takes one command.
+The release has no Apple Developer ID signature or notarization. You can build the source locally.
 
 **Does it need special permissions?**
 No screen recording, no accessibility, no microphone. It needs an administrator account, because
@@ -199,6 +205,12 @@ Yes. BitMatch sets the device's physical format, which is what the DAC reports.
 If it's in the table above, it is set up already. If it isn't, play something and the app appears
 in the popover: choose **Auto** to follow the rate it reports, or pick a fixed rate. Apps that
 report nothing stay on whatever you picked.
+
+## Validation
+
+The 1.0 release checks include simulated playback, 288 combinations of rates, bit depths and channel counts, and read-only checks of six output endpoints on one Mac. Earlier builds were exercised with an iFi ZEN DAC 3. Live switching on a range of external DACs, recording sessions and calls still needs field testing.
+
+After building, run `.build/release/BitMatch --inspect-outputs` to inspect advertised formats without changing the device. The report omits device names and identifiers.
 
 ## Limitations
 
@@ -224,6 +236,8 @@ report nothing stay on whatever you picked.
 - Wireless outputs may restrict format changes. Monitor only is the default.
 
 ## Credits
+
+Software updates use [Sparkle](https://sparkle-project.org/) under its [included license](Resources/Sparkle-LICENSE.txt).
 
 Inspired by [LosslessSwitcher](https://github.com/vincentneo/LosslessSwitcher), which pioneered
 reading the format from the system log. BitMatch is an independent implementation, written from scratch.

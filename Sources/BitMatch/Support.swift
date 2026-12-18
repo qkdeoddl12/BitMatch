@@ -12,6 +12,7 @@ func L(_ english: String, _ korean: String) -> String {
 
 /// 44100 -> "44.1", 48000 -> "48"
 func rateNumber(_ rate: Double) -> String {
+    guard rate.isFinite, (1...10_000_000).contains(rate) else { return "—" }
     let khz = rate / 1000
     return khz == khz.rounded() ? String(Int(khz)) : String(format: "%.1f", khz)
 }
@@ -22,7 +23,7 @@ func formatRate(_ rate: Double) -> String {
 }
 
 /// The single source of truth for the version; build.sh reads it from here.
-let appVersion = "0.5.0"
+let appVersion = "1.0.0"
 
 enum Theme {
     static let brandTop = Color(red: 0.37, green: 0.95, blue: 0.76)

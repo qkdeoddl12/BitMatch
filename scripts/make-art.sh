@@ -23,6 +23,10 @@ sips -z 256 256 "$WORK/icon.png" --out docs/icon.png >/dev/null
 "$BIN" -AppleLanguages "(en)" --render popover docs/screenshot.png
 "$BIN" -AppleLanguages "(en)" --render profile docs/profile.png
 "$BIN" -AppleLanguages "(ko)" --render profile docs/profile-ko.png
+for kind in manual diagnostics; do
+    "$BIN" -AppleLanguages "(en)" -AppleLocale en_US --render "$kind" "docs/$kind.png"
+    "$BIN" -AppleLanguages "(ko)" -AppleLocale ko_KR --render "$kind" "docs/$kind-ko.png"
+done
 # Upload this one by hand under the repository's Settings > Social preview.
 "$BIN" -AppleLanguages "(en)" --render social docs/social-preview.png
 echo "Wrote Resources/AppIcon.icns, docs/icon.png, docs/screenshot.png, docs/profile*.png, docs/social-preview.png"

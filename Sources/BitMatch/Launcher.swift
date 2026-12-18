@@ -17,6 +17,11 @@ enum Launcher {
             exit(SelfTest.run() ? 0 : 1)
         }
 
+        if arguments.contains("--inspect-outputs") {
+            AudioDevice.inspectOutputs()
+            exit(0)
+        }
+
         // One menu bar item is enough.
         if let bundleID = Bundle.main.bundleIdentifier,
            NSRunningApplication.runningApplications(withBundleIdentifier: bundleID).count > 1 {

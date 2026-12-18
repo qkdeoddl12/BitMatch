@@ -78,7 +78,9 @@ enum AudioDevice {
     }
 
     static func nominalRate(_ device: AudioDeviceID) -> Double? {
-        value(device, address(kAudioDevicePropertyNominalSampleRate), initial: Float64(0))
+        guard let rate = value(device, address(kAudioDevicePropertyNominalSampleRate), initial: Float64(0)),
+              rate.isFinite, rate > 0 else { return nil }
+        return rate
     }
 
     static func availableRates(_ device: AudioDeviceID) -> [Double] {
@@ -115,7 +117,7 @@ enum AudioDevice {
 
     static func outputFormat(_ device: AudioDeviceID) -> Format? {
         guard let stream = outputStream(device), let format = physicalFormat(stream),
-              format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate > 0,
+              format.mFormatID == kAudioFormatLinearPCM, format.mSampleRate.isFinite, format.mSampleRate > 0,
               format.mBitsPerChannel > 0, format.mChannelsPerFrame > 0 else { return nil }
         return Format(rate: format.mSampleRate, bits: Int(format.mBitsPerChannel), channels: format.mChannelsPerFrame)
     }
@@ -126,6 +128,7 @@ enum AudioDevice {
     /// exact match > integer multiple (44.1 -> 88.2) > lowest rate above > highest available.
     static func bestRate(for target: Double, among rates: [Double]) -> Double? {
         guard target.isFinite, target > 0 else { return nil }
+        let rates = rates.filter { $0.isFinite && $0 > 0 }.sorted()
         if rates.contains(target) { return target }
         if let multiple = rates.first(where: { $0 > target && $0.truncatingRemainder(dividingBy: target) == 0 }) {
             return multiple
@@ -148,47 +151,87 @@ enum AudioDevice {
         return usable.filter { $0 >= preferred }.min() ?? usable.max()
     }
 
+    /// Resolve the complete physical format before any hardware write. This is also used
+    /// by the compatibility tests and by the read-only device inspection command.
+    static func plan(_ request: OutputRequest, rates: [Double], current: AudioStreamBasicDescription,
+                     formats: [AudioStreamRangedDescription]) -> AudioStreamBasicDescription? {
+        guard let rate = bestRate(for: request.rate, among: rates), !request.fixed || rate == request.rate,
+              current.mFormatID == kAudioFormatLinearPCM, current.mBitsPerChannel > 0,
+              current.mChannelsPerFrame > 0, current.mSampleRate.isFinite, current.mSampleRate > 0
+        else { return nil }
+        let pool = formats.filter {
+            $0.mFormat.mFormatID == kAudioFormatLinearPCM &&
+            $0.mFormat.mChannelsPerFrame == current.mChannelsPerFrame &&
+            $0.mSampleRateRange.mMinimum <= rate && rate <= $0.mSampleRateRange.mMaximum
+        }.map(\.mFormat)
+        guard let bits = chooseDepth(preferred: request.depth, minimum: request.minimum,
+                                     current: Int(current.mBitsPerChannel),
+                                     supported: pool.map({ Int($0.mBitsPerChannel) })) else { return nil }
+        let matches = pool.filter { $0.mBitsPerChannel == bits }
+        guard var format = matches.first(where: { $0.mFormatFlags == current.mFormatFlags }) ?? matches.first
+        else { return nil }
+        format.mSampleRate = rate
+        return format
+    }
+
+    private static func availableFormats(_ stream: AudioStreamID) -> [AudioStreamRangedDescription] {
+        array(stream, address(kAudioStreamPropertyAvailablePhysicalFormats), of: AudioStreamRangedDescription.self)
+    }
+
     static func apply(sampleRate wanted: Double, bitDepth: Int, minimum: Int,
                       to device: AudioDeviceID, uid expectedUID: String, fixed: Bool,
-                      restoring session: RestoreSession? = nil,
-                      permission: () -> Bool) -> ApplyResult? {
-        guard let rate = bestRate(for: wanted, among: availableRates(device)),
-              (!fixed || rate == wanted) else { return nil }
+                      restoring session: RestoreSession? = nil, permission: () -> Bool) -> ApplyResult? {
+        let request = OutputRequest(rate: wanted, depth: bitDepth, minimum: minimum, fixed: fixed)
         guard let stream = outputStream(device), let current = physicalFormat(stream),
-              current.mFormatID == kAudioFormatLinearPCM, current.mBitsPerChannel > 0,
-              current.mChannelsPerFrame > 0 else { return nil }
-        let pool = array(stream, address(kAudioStreamPropertyAvailablePhysicalFormats),
-                         of: AudioStreamRangedDescription.self)
-            .filter {
-                $0.mFormat.mFormatID == kAudioFormatLinearPCM &&
-                $0.mFormat.mChannelsPerFrame == current.mChannelsPerFrame &&
-                $0.mSampleRateRange.mMinimum <= rate && rate <= $0.mSampleRateRange.mMaximum
-            }
-            .map(\.mFormat)
-        let supported = pool.map { Int($0.mBitsPerChannel) }
-        guard let bits = chooseDepth(preferred: bitDepth, minimum: minimum,
-                                     current: Int(current.mBitsPerChannel), supported: supported),
-              device == defaultOutputID(), uid(device) == expectedUID else { return nil }
+              let format = plan(request, rates: availableRates(device), current: current,
+                                formats: availableFormats(stream)) else { return nil }
+        let target = Format(rate: format.mSampleRate, bits: Int(format.mBitsPerChannel),
+                            channels: format.mChannelsPerFrame)
+        let before = Format(rate: current.mSampleRate, bits: Int(current.mBitsPerChannel),
+                            channels: current.mChannelsPerFrame)
         if let session {
-            guard session.owns(device: device, uid: expectedUID, current: outputFormat(device)),
+            guard session.owns(device: device, uid: expectedUID, current: before),
                   session.written.rate == nominalRate(device), isIdle(device),
-                  session.original == Format(rate: rate, bits: bits, channels: current.mChannelsPerFrame)
-            else { return nil }
+                  session.original == target else { return nil }
         }
-        let target = Format(rate: rate, bits: bits, channels: current.mChannelsPerFrame)
+        func stillSelected() -> Bool {
+            permission() && device == defaultOutputID() && uid(device) == expectedUID && outputStream(device) == stream
+        }
         var changing = false
-        let matches = pool.filter { $0.mBitsPerChannel == bits }
-        if (current.mSampleRate != rate || current.mBitsPerChannel != bits),
-           var format = matches.first(where: { $0.mFormatFlags == current.mFormatFlags }) ?? matches.first {
-            guard permission(), device == defaultOutputID(), uid(device) == expectedUID else { return nil }
-            format.mSampleRate = rate
-            changing = set(stream, address(kAudioStreamPropertyPhysicalFormat), format)
+        if before != target {
+            // Never retry an unsupported physical change as a nominal-only request. That
+            // can cause a driver to choose a different channel count or a lower depth.
+            guard stillSelected(), outputFormat(device) == before,
+                  set(stream, address(kAudioStreamPropertyPhysicalFormat), format) else { return nil }
+            changing = true
         }
-        if device == defaultOutputID(), uid(device) == expectedUID,
-           nominalRate(device) != rate, permission(), set(device, address(kAudioDevicePropertyNominalSampleRate), rate) {
+        // Drivers may settle asynchronously. Do not fight an in-flight format change.
+        if nominalRate(device) != target.rate, stillSelected(), outputFormat(device) == target,
+           set(device, address(kAudioDevicePropertyNominalSampleRate), target.rate) {
             changing = true
         }
         return ApplyResult(target: target, changing: changing)
+    }
+
+    /// Includes no user names, persistent device identifiers or playback metadata.
+    static func inspectOutputs() {
+        let ids = array(AudioObjectID(kAudioObjectSystemObject), address(kAudioHardwarePropertyDevices),
+                        of: AudioObjectID.self)
+        for (index, id) in ids.enumerated() {
+            guard let stream = outputStream(id), let current = physicalFormat(stream) else { continue }
+            let rates = availableRates(id)
+            let formats = availableFormats(stream)
+            let transport = value(id, address(kAudioDevicePropertyTransportType), initial: UInt32(0))
+            let initial = DeviceProfile.initial(transport: transport, legacyDepth: nil)
+            let supported = rates.compactMap { rate -> String? in
+                let request = OutputRequest(rate: rate, depth: 24, minimum: 16, fixed: true)
+                guard let target = plan(request, rates: rates, current: current, formats: formats) else { return nil }
+                return "\(rateNumber(rate))/\(target.mBitsPerChannel)"
+            }
+            print("Output \(index + 1)\(defaultOutputID() == id ? " (default)" : "") • \(initial.mode.rawValue) by default")
+            print("  \(formatRate(current.mSampleRate)) · \(current.mBitsPerChannel)-bit · \(current.mChannelsPerFrame) ch")
+            print("  Advertised Smart targets (kHz/bit, 16-bit source): \(supported.joined(separator: " "))")
+        }
     }
 
     // MARK: Who is playing

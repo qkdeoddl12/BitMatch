@@ -227,8 +227,74 @@ enum SelfTest {
         checkRestore(check)
         checkProtection(check)
         checkManual(check)
+        checkCompatibility(check)
         print(failures == 0 ? "All checks passed. (\(checks))" : "\(failures) check(s) FAILED.")
         return failures == 0
+    }
+
+    private static func checkCompatibility(_ check: (String, Bool) -> Void) {
+        typealias RangeFormat = AudioStreamRangedDescription
+        func pcm(_ depth: UInt32, channels: UInt32 = 2, flags: UInt32 = kAudioFormatFlagIsSignedInteger,
+                 low: Double = 44100, high: Double = 192000) -> RangeFormat {
+            var desc = AudioStreamBasicDescription()
+            desc.mSampleRate = low
+            desc.mFormatID = kAudioFormatLinearPCM
+            desc.mBitsPerChannel = depth
+            desc.mChannelsPerFrame = channels
+            desc.mFormatFlags = flags
+            return RangeFormat(mFormat: desc, mSampleRateRange: .init(mMinimum: low, mMaximum: high))
+        }
+        func target(_ available: [RangeFormat], current: RangeFormat? = nil, rate: Double = 96000,
+                    depth: Int = 24, minimum: Int = 16, fixed: Bool = false,
+                    rates: [Double] = [192000, 96000, 48000, 44100]) -> AudioStreamBasicDescription? {
+            AudioDevice.plan(.init(rate: rate, depth: depth, minimum: minimum, fixed: fixed),
+                             rates: rates, current: (current ?? pcm(24)).mFormat, formats: available)
+        }
+        let studio = [pcm(32), pcm(16), pcm(24)]
+        check("variable-rate DAC uses exact 96/24", target(studio)?.mSampleRate == 96000 && target(studio)?.mBitsPerChannel == 24)
+        check("16-bit DAC accepts CD", target([pcm(16)], rate: 44100)?.mBitsPerChannel == 16)
+        check("16-bit DAC rejects a 24-bit source", target([pcm(16)], minimum: 24) == nil)
+        check("32-bit DAC can pad 24-bit audio", target([pcm(32)], minimum: 24)?.mBitsPerChannel == 32)
+        check("no silent downshift with Keep", target([pcm(16)], depth: 0) == nil)
+        check("no stereo to 8-channel conversion", target([pcm(24, channels: 8)]) == nil)
+        check("8-channel interface stays at 8", target([pcm(24), pcm(32, channels: 8)], current: pcm(24, channels: 8))?.mChannelsPerFrame == 8)
+        check("rate-specific depth limits respected", target([pcm(24, high: 48000), pcm(16)], minimum: 24) == nil)
+        check("fixed 88.2 unsupported never rounds", target(studio, rate: 88200, fixed: true) == nil)
+        check("unsorted 48-family fallback picks 96", target(studio, rate: 48000, rates: [192000, 96000, 44100])?.mSampleRate == 96000)
+        check("driver flags preferred", target([pcm(24, flags: 0), pcm(24)])?.mFormatFlags == kAudioFormatFlagIsSignedInteger)
+        check("no advertised physical formats leaves device alone", target([]) == nil)
+        var encoded = pcm(24)
+        encoded.mFormat.mFormatID = kAudioFormatAC3
+        check("encoded streams are excluded on both sides", target([encoded]) == nil && target(studio, current: encoded) == nil)
+        check("invalid rates safely rejected", target(studio, rate: .nan) == nil && target(studio, rates: [.infinity, 0, -1]) == nil)
+        check("non-finite rates do not crash display", rateNumber(.infinity) == "—" && rateNumber(.nan) == "—")
+        let transports: [UInt32] = [kAudioDeviceTransportTypeAirPlay, kAudioDeviceTransportTypeBluetooth,
+                                     kAudioDeviceTransportTypeBluetoothLE, kAudioDeviceTransportTypeBuiltIn,
+                                     kAudioDeviceTransportTypeDisplayPort, kAudioDeviceTransportTypeHDMI,
+                                     kAudioDeviceTransportTypeVirtual, kAudioDeviceTransportTypeAggregate]
+        check("wireless, built-in, display and virtual devices default to monitor", transports.allSatisfy {
+            DeviceProfile.initial(transport: $0, legacyDepth: nil).mode == .monitor
+        })
+        // Exercise the full planner over common rates, channel layouts and source depths.
+        var safe = true
+        for channels: UInt32 in [1, 2, 6, 8] {
+            for rate: Double in [44100, 48000, 88200, 96000, 176400, 192000, 352800, 384000] {
+                for minimum in [16, 24, 32] {
+                    for bits: UInt32 in [16, 24, 32] {
+                        let output = target([pcm(bits, channels: channels, high: 384000)],
+                                            current: pcm(24, channels: channels), rate: rate, minimum: minimum,
+                                            fixed: true, rates: [rate])
+                        if bits < minimum {
+                            safe = safe && output == nil
+                        } else {
+                            safe = safe && output?.mSampleRate == rate && output?.mBitsPerChannel == bits &&
+                                   output?.mChannelsPerFrame == channels
+                        }
+                    }
+                }
+            }
+        }
+        check("288 simulated rate/depth/channel combinations", safe)
     }
 
     private static func checkManual(_ check: (String, Bool) -> Void) {
